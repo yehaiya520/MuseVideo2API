@@ -22,7 +22,7 @@
 ## 快速开始
 
 1. 安装 [Python 3.12 x64](https://www.python.org/downloads/windows/)，保留 Python Launcher。准备好 Chrome 或 Edge。
-2. [下载源码 ZIP](https://github.com/yehaiya520/MuseVideo2API/archive/refs/tags/v2.1.0.zip)，解压到可写的短路径，例如 `D:\Apps\MuseVideo2API`。
+2. [下载源码 ZIP](https://github.com/yehaiya520/MuseVideo2API/archive/refs/tags/v2.1.1.zip)，解压到可写的短路径，例如 `D:\Apps\MuseVideo2API`。
 3. 双击 **Start.cmd**。首次启动会创建独立环境、安装依赖、校验生成服务，并自动打开工作台。以后可从桌面快捷方式启动。
 4. 打开 **账号导入**，按页面指引连接自己的 Muse 账号。回到 **创作工作台**，点击「试试示例」，选 5 秒并生成。
 
@@ -45,6 +45,12 @@ cd MuseVideo2API
 | 保留参考风格，重新构图 | 选择「自由参考」，点击素材编号，将引用插入提示词。 |
 | 继续前一个镜头 | 从媒体库选取视频，在「视频编辑」和「视频续拍」中选择用途。 |
 | 先做分镜再拍 | 切换到图片生成，预览结果后点击「用作参考」。 |
+
+### 给镜头和风格留出独立的位置
+
+在提示词框下方选择「镜头」和「风格」，正文和字数保持原样。每类可选一项，点击 × 即可清除。收藏提示词时会一起保存当前选项。
+
+![镜头与风格胶囊，风格选择面板展示六种色样与说明](docs/directions.png)
 
 **可以从这条提示词开始**
 

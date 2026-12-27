@@ -87,7 +87,7 @@ def serve():
     import uvicorn
     from fastapi.staticfiles import StaticFiles
     @app.get('/studio-id',include_in_schema=False)
-    def instance():return {'app':identity,'studio':'2.1.0','delivery':delivery_status,'ffmpeg':bool(shutil.which('ffmpeg'))}
+    def instance():return {'app':identity,'studio':'2.1.1','delivery':delivery_status,'ffmpeg':bool(shutil.which('ffmpeg'))}
     class StudioFiles(StaticFiles):
         async def get_response(self,path,scope):
             response=await super().get_response(path,scope)

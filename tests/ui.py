@@ -20,7 +20,7 @@ def run():
         if path=='/v1/videos/demo':
             return r.fulfill(json={'progress':40,'status':'processing','kind':'video','attempt':1})
         if path=='/readyz':return r.fulfill(json={'accounts':1})
-        return r.fulfill(json={'media':[],'accounts':[],'tasks':[],'config':{},'paths':{},'queue_timeout':3600,'studio':'2.1.0','delivery':'v2','ffmpeg':True})
+        return r.fulfill(json={'media':[],'accounts':[],'tasks':[],'config':{},'paths':{},'queue_timeout':3600,'studio':'2.1.1','delivery':'v2','ffmpeg':True})
     with sync_playwright() as pl:
         b=pl.chromium.launch(channel='chrome',headless=True)
         c=b.new_context(viewport={'width':1440,'height':884})

@@ -1,3 +1,15 @@
+# MuseVideo2API 2.1.1
+
+## 镜头与风格胶囊
+
+- 提示词下方新增两个独立胶囊，提供六种运镜和六种风格。点击胶囊可更换，点击 × 或再次选择可清除。
+- 选项随生成请求提交，保留原始提示词、字数与补充要求。图片模式只应用风格，切回视频时恢复镜头。
+- 刷新和收藏可保留选择，支持键盘操作和窄屏布局。
+
+首次安装请下载 **Source code (zip)**，解压后运行 **Start.cmd**。已有源码版用户请先备份本机数据，停止后台后更新源码并保留 .local 目录。
+
+[使用手册](https://github.com/yehaiya520/MuseVideo2API/blob/v2.1.1/docs/GUIDE.md)
+
 # MuseVideo2API 2.1.0
 
 首个公开源码版本，面向 Windows 10 / 11 x64。安装 Python 3.12 和 Chrome 或 Edge 后，下载下方 **Source code (zip)**，解压并运行 **Start.cmd**。
