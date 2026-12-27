@@ -1,0 +1,124 @@
+<!doctype html>
+<html lang="zh-CN"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>MuseVideo2API · 创作工作台</title>
+<link rel="icon" href="./mark.svg"><link rel="stylesheet" href="./studio.css">
+<script defer src="./landscape.js"></script><script defer src="./studio.js"></script>
+<script defer src="./navigation.js"></script><link rel="stylesheet" href="./atelier.css"></head><body>
+<header><div class="bar"><div class="brand"><img src="./mark.svg" alt="" width="34" height="34">MuseVideo<span>2API</span></div>
+<button id="navToggle" aria-expanded="false" aria-label="展开导航">☰</button><nav id="mainTabs" aria-label="主导航">
+<button data-t="studio" class="current" aria-current="page">创作工作台</button>
+<button data-t="chat">对话</button>
+
+<button data-t="tasks">任务记录</button>
+<button data-t="media">媒体库</button>
+<button data-t="pool">账号池</button><button data-t="cookie">账号导入</button><button data-t="docs">接入文档</button>
+<button data-t="settings">系统设置</button>
+</nav><button id="mvLive" hidden></button><button id="mvOnline">连接中</button><button id="mvUpgrade" title="更新本机生成服务">更新并同步</button></div></header><button id="navShade" aria-label="关闭导航" hidden></button>
+<div id="updateMsg" role="status" hidden></div><main id="studioMain"><section class="tab active" id="tab-play">
+<div class="mv">
+  <div class="mvline mvtop">
+    <h1>创作工作台</h1><div><button id="mvPrompts"><i data-ic="bulb"></i>提示词库</button><button id="mvMedia"><i data-ic="library"></i>浏览作品</button>
+    <button id="mvTasks"><i data-ic="history"></i>最近任务</button></div>
+  </div>
+  <div id="onboard" hidden><div><strong>连接第一个 Muse 账号</strong><br><small>服务已启动。添加账号后即可开始生成。</small></div><button id="startImport">添加账号 →</button></div><div class="mvgrid">
+    <div class="composer">
+      <div class="mvswitch" id="mvKind">
+        <button data-kind="video" aria-pressed="true"><i data-ic="video"></i>视频生成</button>
+        <button data-kind="image" aria-pressed="false"><i data-ic="image"></i>图片生成</button>
+      </div>
+      <div class="mvline">
+        <strong>参考素材 <small id="mvCount">0 / 10</small></strong>
+        <div><button class="flat" id="mvClear" hidden>清空</button><button class="flat" id="mvLibrary"><i data-ic="library"></i>从媒体库选取</button></div>
+      </div>
+      <div id="mvDrop">
+        <div id="mvRefs"></div>
+        <input id="mvFiles" type="file" multiple hidden>
+        <button id="mvAdd"><i data-ic="upload"></i><span>点击上传，或拖入、粘贴素材</span><small>图片、视频、音频、文档 · 单个 ≤ 40 MiB</small></button>
+      </div>
+      <div id="mvModeRow" hidden>
+        <div class="mvline"><strong>素材用途</strong><select id="mvMode" aria-label="素材用途"></select></div>
+        <small id="mvHint"></small>
+      </div>
+      <div class="mvline">
+        <label for="mvPrompt">提示词</label>
+        <div><button id="mvBookmark" class="flat">收藏</button><button id="mvExample" class="flat"><i data-ic="bulb"></i>试试示例</button></div>
+      </div>
+      <div class="mvwrite">
+        <textarea id="mvPrompt" rows="4" spellcheck="false" placeholder="描述主体、动作、镜头运动和声音…"></textarea>
+        <div class="mvline"><div id="mvTools"><select id="mvShot" aria-label="添加镜头描述"><option value="">＋ 镜头</option><option>缓慢推近</option><option>环绕主体</option><option>平移跟拍</option><option>俯拍拉远</option><option>固定机位</option></select>
+        <select id="mvStyle" aria-label="添加风格描述"><option value="">＋ 风格</option><option>电影胶片</option><option>写实摄影</option><option>日系水彩</option><option>复古像素</option><option>黏土定格</option><option>黑白高反差</option></select></div>
+        <small id="mvLen">0 字</small></div>
+      </div>
+      <div class="mvline"><strong>画面比例</strong><small id="mvShape"></small></div>
+      <div id="mvRatios" role="group" aria-label="画面比例"></div>
+      <div id="mvTime">
+        <div class="mvline"><label for="mvRange">视频时长</label><div id="mvPresets"></div><div><input aria-label="时长（秒）" type="number" min="4" max="30" id="mvSec" value="5"> 秒</div></div>
+        <input aria-label="视频时长" type="range" min="4" max="30" value="5" id="mvRange">
+      </div>
+      <details id="mvMore"><summary>高级设置</summary>
+        <div class="mvline"><label id="mvQuality">画质提示<input id="mvRes" type="text" placeholder="例如 720p，由模型决定"></label>
+        <label>超时（秒）<input id="mvTimeout" type="number" min="1" placeholder="自动"></label></div>
+        <label>补充要求<textarea id="mvExtra" rows="2" placeholder="如环境音、台词、需要避免的元素"></textarea></label>
+        <small>最多 10 个素材，合计 ≤ 100 MiB，单段参考视频 ≤ 120 秒。</small>
+      </details>
+      <div id="mvError" role="alert" hidden></div>
+      <button id="mvGo"><i data-ic="spark"></i><span>生成视频</span><kbd>Ctrl ↵</kbd></button>
+    </div>
+    <div class="monitor">
+      <div class="mvline"><strong id="mvTitle">画面预览</strong><small id="mvSpec"></small></div>
+      <div class="mvscreen" id="mvScreen">
+        <canvas id="mvArt" width="1600" height="900" aria-label="暮色山湖示例插画"></canvas>
+        <div id="mvCaption"><span>灵感示例</span><strong>暮色行舟</strong><button id="mvUse">使用提示词 <i data-ic="arrow"></i></button></div>
+        <div id="mvView" hidden></div>
+        <div id="mvBusy" role="status" hidden><span class="spin"></span><b></b><div id="mvSteps" aria-hidden="true"><span>准备</span><span>送达</span><span>生成</span><span>取回</span></div><small></small><div id="mvDetail"></div></div>
+      </div>
+      <div class="mvline mvtransport"><small id="mvInfo"></small>
+        <div id="mvActions" hidden>
+          <button id="mvFull" title="放大预览" aria-label="放大预览"><i data-ic="full"></i></button>
+          <button id="mvReuse"><i data-ic="plus"></i>用作参考</button>
+          <a id="mvSave" download><i data-ic="down"></i>下载</a>
+        </div>
+      </div>
+      <div class="mvline"><strong>最近作品</strong><button class="flat" id="mvAll">全部作品 <i data-ic="arrow"></i></button></div>
+      <div id="mvRecent"></div>
+      <div id="mvStatus" role="status"></div>
+      <section id="mvTrack" hidden><div class="mvline"><strong>任务动态</strong><button class="flat" id="mvTrackOpen">查看记录</button></div><div id="mvTimeline"></div></section>
+    </div>
+  </div>
+  <dialog id="mvModal"><div class="mvline"><strong id="mvModalTitle"></strong><button id="mvClose" aria-label="关闭">✕</button></div><div id="mvBody"></div></dialog>
+</div>
+</section>
+</main><main id="operations" hidden>
+ <div class="page-head"><h1 id="heading"></h1><button id="reloadView">刷新</button></div>
+ <p id="feedback" role="status"></p>
+ <section id="chat" hidden>
+  <div id="talk" aria-live="polite"></div>
+  <form class="card" id="ask"><label>对话内容<textarea id="question" rows="5" required placeholder="描述镜头，或让 Muse 帮你整理提示词…"></textarea></label>
+   <div class="actions"><input id="picture" type="file" accept="image/png,image/jpeg,image/webp"><button type="button" id="clearChat">清空对话</button><button class="primary">发送</button></div></form>
+ </section>
+ <section id="tasks" hidden><div class="actions"><input type="search" placeholder="搜索提示词或任务编号" id="findTask"><select aria-label="任务状态" id="filterTask"><option value="">所有状态</option><option value="processing">进行中</option><option value="queued">排队中</option><option value="failed">失败</option><option value="completed">已完成</option></select></div><div id="jobRows"></div></section>
+ <section id="media" hidden><div class="actions"><select aria-label="作品类型" id="filterMedia"><option value="">全部作品</option><option value="video">视频</option><option value="image">图片</option></select></div><div class="works" id="works"></div></section>
+ <section id="pool" hidden><div class="actions"><input type="search" placeholder="搜索账号标签或编号" id="findAccount"><button id="keepAll">全部保活</button><button id="addUser" class="primary">添加账号</button></div><div id="summary"></div><div id="users"></div></section>
+ <section id="cookie" hidden>
+  <div class="card"><h2>用浏览器扩展连接 Muse</h2><p>在 Chrome 打开扩展管理，启用开发者模式，选择「加载已解压的扩展程序」。加载前请核对扩展源码和权限。</p>
+   <div class="actions"><button id="extFolder">复制扩展目录</button><button id="extPage">复制扩展管理地址</button></div>
+   <p>将本机服务地址和密钥填入扩展。在同一浏览器中登录自己的 Muse 账号，确认导入后回到账号池查看。</p>
+   <div class="actions"><button id="base">复制本机地址</button><button data-copy-key>复制密钥</button><button id="viewPool" class="primary">查看账号池</button></div>
+   <p id="accountTotal"></p>
+  </div>
+  <div class="card"><h2>本机数据</h2><p>登录会话保存在本机。请勿分享运行目录、会话、密钥或带有隐私信息的截图。主动退出 Muse 后会话可能失效。</p></div>
+ </section>
+ <section id="docs" hidden><div class="card"><h2>使用本地 HTTP API</h2><p>将系统设置中的密钥作为 Bearer 令牌传入。提交任务后保存返回的 id，查询原任务即可。</p><pre id="exampleCode"></pre><button id="copyExample">复制示例</button></div><div class="card"><h2>本机接口清单</h2><pre id="endpoints"></pre></div></section>
+ <section id="settings" class="cards" hidden>
+  <form class="card" id="preferences"><h2>创作偏好</h2>
+   <label>默认类型<select id="prefKind"><option value="video">视频</option><option value="image">图片</option></select></label>
+   <label>画面比例<select id="prefRatio"><option value="auto">自动</option><option>21:9</option><option>16:9</option><option>9:16</option><option>1:1</option><option>4:3</option><option>3:4</option></select></label>
+   <label>时长（秒）<input id="prefTime" type="number" min="4" max="30" required value="5"></label>
+   <label>图片用途<select id="prefMode"><option value="ref">自由参考</option><option value="frame">首帧驱动</option></select></label>
+   <button id="savePref" class="primary">应用到工作台</button></form>
+  <div><div class="card"><h2>本机 API</h2><p id="address"></p><div class="actions"><button id="copyApi">复制接口地址</button><button data-copy-key>复制密钥</button><button id="rotate">重置密钥</button></div></div>
+   <form class="card" id="queueForm"><h2>任务与服务</h2><p id="engineInfo"></p><label>最长排队秒数（0 为不限）<input id="queueWait" type="number" required min="0" max="86400"></label><div class="actions"><button>保存队列设置</button><button id="checkVersion" type="button">检查服务更新</button></div><p id="version"></p></form>
+  </div>
+ </section>
+</main><div id="notice" hidden role="status"></div></body></html>
