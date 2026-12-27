@@ -74,7 +74,7 @@ main{padding-block:clamp(16px,2vw,34px) 40px}
 .mvwrite:focus-within,.mv textarea:focus,.mv input:focus{border-color:#9f88ed;outline:0}
 #mvPrompt{display:block;background:none;border:0;padding:0;font-size:14px;min-height:85px;line-height:1.7;resize:vertical;margin-bottom:6px}
 .mv textarea::placeholder,.mv input::placeholder{color:#838390}
-#mvTools select{width:auto;padding:4px 7px;font-size:12px;appearance:none;color:#c1becd;background:#202129;border:0;cursor:pointer}
+
 #mvRatios{gap:6px;margin-top:10px}
 #mvRatios button{flex:1;flex-direction:column;padding:8px 0;gap:5px;font:12px 'Segoe UI';color:#bbb9c7;min-width:0}
 #mvRatios b{display:grid;place-items:center;height:17px}
@@ -123,7 +123,7 @@ main{padding-block:clamp(16px,2vw,34px) 40px}
 @media(max-width:1080px){.mvgrid{grid-template-columns:minmax(370px,1fr) minmax(0,1.12fr);gap:18px}.bar,main{padding-inline:18px}#mvRecent{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @media(max-width:780px){.bar{height:56px;gap:10px}.brand{font-size:17px}.brand img{width:27px;height:27px;margin-right:6px}.backend{font-size:12px;padding-left:10px}#mvOnline{font-size:11px}.bar,main{padding-inline:12px}.mvtop>div button{font-size:12px;padding:6px 8px}.mvtop button svg{display:none}}
 @media(max-width:480px){#mvOnline{font-size:0;gap:0}}
-@media(max-width:780px){.mvgrid{grid-template-columns:1fr}.monitor{position:static}.mvtop{margin:4px 0 14px}.mv h1{font-size:21px}.mvtop button{padding:5px 9px}.mvline{flex-wrap:wrap}.mvline>div{max-width:100%}#mvBody.gallery{grid-template-columns:repeat(2,minmax(0,1fr))}.mv #mvUse{padding:5px 9px}.mv #mvGo kbd{display:none}#mvTools select{max-width:94px}.mv #mvRatios button{font-size:11px}.mv #mvAdd{white-space:normal}}
+@media(max-width:780px){.mvgrid{grid-template-columns:1fr}.monitor{position:static}.mvtop{margin:4px 0 14px}.mv h1{font-size:21px}.mvtop button{padding:5px 9px}.mvline{flex-wrap:wrap}.mvline>div{max-width:100%}#mvBody.gallery{grid-template-columns:repeat(2,minmax(0,1fr))}.mv #mvUse{padding:5px 9px}.mv #mvGo kbd{display:none}.mv #mvRatios button{font-size:11px}.mv #mvAdd{white-space:normal}}
 
 .mvref .mvline{flex-wrap:nowrap}
 .mvref .mvline button{padding-inline:2px}

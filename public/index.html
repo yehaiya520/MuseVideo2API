@@ -46,9 +46,12 @@
       </div>
       <div class="mvwrite">
         <textarea id="mvPrompt" rows="4" spellcheck="false" placeholder="描述主体、动作、镜头运动和声音…"></textarea>
-        <div class="mvline"><div id="mvTools"><select id="mvShot" aria-label="添加镜头描述"><option value="">＋ 镜头</option><option>缓慢推近</option><option>环绕主体</option><option>平移跟拍</option><option>俯拍拉远</option><option>固定机位</option></select>
-        <select id="mvStyle" aria-label="添加风格描述"><option value="">＋ 风格</option><option>电影胶片</option><option>写实摄影</option><option>日系水彩</option><option>复古像素</option><option>黏土定格</option><option>黑白高反差</option></select></div>
-        <small id="mvLen">0 字</small></div>
+      </div>
+      <div id="mvTools" role="group" aria-label="提示词附加选项">
+        <div class="mvPill" id="mvShot"></div>
+        <div class="mvPill" id="mvStyle"></div>
+        <small id="mvLen">0 字</small>
+        <div id="mvDirectionMenu" role="menu" hidden></div>
       </div>
       <div class="mvline"><strong>画面比例</strong><small id="mvShape"></small></div>
       <div id="mvRatios" role="group" aria-label="画面比例"></div>

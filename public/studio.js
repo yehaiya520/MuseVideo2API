@@ -40,7 +40,122 @@ function toast(message){
  function insert(s){p.setRangeText(s,p.selectionStart,p.selectionEnd,'end');updatePrompt();p.focus()}
  p.oninput=updatePrompt;
  el('Example').onclick=el('Use').onclick=()=>{if(!p.value.trim()||confirm('用示例替换当前提示词？')){p.value=examples[kind];updatePrompt();p.focus()}};
- for(let k of ['Shot','Style'])el(k).onchange=e=>{if(e.target.value)insert(e.target.value+'，');e.target.selectedIndex=0};
+ // These controls are separate from the text editor and travel with the draft.
+ const directions={
+   Shot:{label:'镜头',symbol:'video',choices:[
+     ['缓慢推近','平稳靠近主体','push'],
+     ['环绕主体','围绕主体运镜','orbit'],
+     ['平移跟拍','横向跟随动作','track'],
+     ['俯拍拉远','由近及远展现场景','pull'],
+     ['固定机位','锁定视角与构图','fixed'],
+     ['轻微手持','自然的呼吸感','hand']
+   ]},
+   Style:{label:'风格',symbol:'palette',choices:[
+     ['电影胶片','暖调与细腻颗粒','film'],
+     ['写实摄影','自然光与真实质感','photo'],
+     ['日系水彩','轻盈的透明叠色','wash'],
+     ['复古像素','低分辨率色块','pixel'],
+     ['黏土定格','立体手作质感','clay'],
+     ['黑白高反差','鲜明的光影层次','mono']
+   ]}
+ };
+ Object.assign(paths,{
+   palette:'M12 3a9 9 0 1 0 0 18c3 0 2-2 2-3.5S15 15 17 15h1c5 0 4-12-6-12ZM7 13h.1M9 8h.1M14 7h.1M17 10h.1',
+   downSmall:'m6 9 6 6 6-6', tick:'m5 12 5 5L20 7',
+   push:'M3 9V4h5M16 4h5v5M21 15v5h-5M8 20H3v-5M7 12h10m-4-4 4 4-4 4',
+   orbit:'M15 9a3 3 0 1 1-6 0 3 3 0 0 1 6 0ZM5 10C-1 14 5 18 12 18s13-4 7-8m-10 5 3 3-3 3',
+   track:'M3 7h18M3 17h18M6 12h12m-3-3 3 3-3 3',
+   pull:'M4 9V4h5m6 0h5v5M4 15v5h5m6 0h5v-5M4 4l5 5m11-5-5 5m5 11-5-5M4 20l5-5',
+   fixed:'M4 5h16v10H4zM12 15v6m-5 0 3-6m7 6-3-6M14 10a2 2 0 1 1-4 0 2 2 0 0 1 4 0',
+   hand:'M4 6l13-2 2 12-13 2zM2 11l1 7m18-12 1 7M9 10l5-1'
+ });
+ const tools=el('Tools'),picker=el('DirectionMenu');
+ let selectedTags={Shot:'',Style:''},menuKey=null;
+ function currentTags(){
+   return {Shot:video()?selectedTags.Shot:'',Style:selectedTags.Style}
+ }
+ function hydrateTags(saved={}){
+   for(const [key,group] of Object.entries(directions)){
+     selectedTags[key]=group.choices.some(([name])=>name===saved?.[key])?saved[key]:'';
+     paintTag(key)
+   }
+ }
+ function paintTag(key){
+   const group=directions[key],value=selectedTags[key],wrap=el(key),trigger=wrap.firstElementChild;
+   const item=group.choices.find(([name])=>name===value);
+   const label=group.label+(value?'，'+value:'');
+   trigger.replaceChildren(item?tagSymbol(key,item[2]):icon(group.symbol),node('span','',group.label));
+   if(value)trigger.append(node('strong','',value));
+   else trigger.append(icon('downSmall'));
+   trigger.title=value?'更换'+label:'选择'+label;
+   trigger.setAttribute('aria-label',trigger.title);
+   wrap.classList.toggle('chosen',!!value);
+   wrap.lastElementChild.hidden=!value
+ }
+ function tagSymbol(key,symbol){
+   return key==='Style'?node('i','mvSample '+symbol):icon(symbol)
+ }
+ function dismissTags(focus=false){
+   if(!menuKey)return;
+   const trigger=el(menuKey).firstElementChild;
+   trigger.setAttribute('aria-expanded','false');picker.hidden=true;menuKey=null;
+   if(focus)trigger.focus({preventScroll:true})
+ }
+ function placeTags(){
+   if(!menuKey)return;
+   const r=tools.getBoundingClientRect();
+   const above=r.top-(innerWidth<=850?68:12),below=innerHeight-r.bottom-12;
+   const up=below<266&&above>below;
+   picker.classList.toggle('up',up);
+   picker.style.maxHeight=Math.max(100,(up?above:below)-6)+'px'
+ }
+ function showTags(key){
+   if(menuKey===key)return dismissTags(true);
+   dismissTags();
+   menuKey=key;
+   const group=directions[key],trigger=el(key).firstElementChild;
+   picker.dataset.group=key;picker.setAttribute('aria-label','选择'+group.label);
+   trigger.setAttribute('aria-expanded','true');
+   const top=node('div','mvPickerTop'),options=node('div','mvTagGrid');
+   top.append(node('b','','选择'+group.label),node('small','','单选 · 再点取消'));
+   group.choices.forEach(([name,desc,symbol])=>{
+     const active=selectedTags[key]===name;
+     const choice=button(name,null,()=>{
+       selectedTags[key]=active?'':name;paintTag(key);dismissTags(true)
+     },'mvTagOption');
+     choice.title=desc;choice.type='button';
+     choice.setAttribute('role','menuitemradio');choice.setAttribute('aria-checked',String(active));
+     const text=node('span');text.append(node('b','',name),node('small','',desc));
+     choice.replaceChildren(tagSymbol(key,symbol),text);
+     if(active)choice.append(icon('tick'));
+     options.append(choice)
+   });
+   picker.replaceChildren(top,options);picker.hidden=false;placeTags();
+   (options.querySelector('[aria-checked=true]')||options.firstChild).focus({preventScroll:true})
+ }
+ for(const [key,group] of Object.entries(directions)){
+   const wrap=el(key),trigger=button(group.label,null,()=>showTags(key),'mvTrigger');
+   trigger.type='button';trigger.setAttribute('aria-haspopup','menu');
+   trigger.setAttribute('aria-controls',picker.id);trigger.setAttribute('aria-expanded','false');
+   trigger.onkeydown=e=>{if(['ArrowDown','ArrowUp'].includes(e.key)){e.preventDefault();showTags(key)}};
+   const remove=button('清除'+group.label,'close',()=>{
+     dismissTags();selectedTags[key]='';paintTag(key);trigger.focus({preventScroll:true})
+   },'mvClearTag');
+   remove.type='button';
+   wrap.append(trigger,remove);paintTag(key)
+ }
+ picker.onkeydown=e=>{
+   const choices=[...picker.querySelectorAll('button')],i=choices.indexOf(document.activeElement);
+   const step={ArrowDown:2,ArrowUp:-2,ArrowLeft:-1,ArrowRight:1,Home:-i,End:choices.length-1-i}[e.key];
+   if(step!=null){e.preventDefault();choices[(i+step+choices.length)%choices.length].focus()}
+   if(e.key==='Tab'){dismissTags(true)}
+ };
+ document.addEventListener('pointerdown',e=>{if(!tools.contains(e.target))dismissTags()});
+ document.addEventListener('focusin',e=>{if(!tools.contains(e.target))dismissTags()});
+ document.addEventListener('keydown',e=>{if(menuKey&&e.key==='Escape'){e.preventDefault();dismissTags(true)}});
+ window.addEventListener('resize',placeTags);
+ window.addEventListener('scroll',placeTags,{passive:true});
+
  function open(title,content,cls=''){
    el('ModalTitle').textContent=title;el('Body').className=cls;el('Body').replaceChildren(content);modal.showModal()
  }
@@ -117,7 +232,7 @@ function toast(message){
  document.addEventListener('drop',e=>{root.classList.remove('drag');if(active()&&e.dataTransfer.files.length){e.preventDefault();if(!modal.open)add(e.dataTransfer.files)}});
  function settings(){
   const v=video(),has=k=>refs.some(a=>a.kind===k);
-  show('Time',v);show('Shot',v);show('Quality',v);show('ModeRow',v&&refs.length);
+  dismissTags();show('Time',v);show('Shot',v);show('Quality',v);show('ModeRow',v&&refs.length);
   p.placeholder=v?'描述主体、动作、镜头运动和声音…':'描述画面主体、构图、光线和绘画风格…';
   el('Timeout').max=v?'86400':'600';
   const options=[['ref','自由参考','点击素材编号插入提示词，可指定主体、风格或出场时间。']];
@@ -169,8 +284,9 @@ function toast(message){
  el('Bookmark').onclick=()=>{
    const text=p.value.trim();if(!text){p.focus();return toast('请先写下提示词')}
    const list=shelf();
-   if(list.some(item=>item.text===text))return toast('提示词已收藏');
-   if(saveShelf([{text},...list]))toast('已收藏到本机提示词库')
+   const tags=currentTags();
+   if(list.some(item=>item.text===text&&(item.tags?.Shot||'')===tags.Shot&&(item.tags?.Style||'')===tags.Style))return toast('提示词已收藏');
+   if(saveShelf([{text,tags},...list]))toast('已收藏到本机提示词库')
  };
  const recipes=[
   ['自然 · 空镜','晨光穿过薄雾，山间小溪流过青苔和落叶，逆光下浮动着细小水珠。','镜头贴近水面缓慢前行，只保留流水和清晨的鸟鸣。'],
@@ -189,13 +305,14 @@ function toast(message){
     const row=node('article','job'),tools=node('div','jobbuttons');
     const use=button('使用',null,()=>{
       if(p.value.trim()&&!confirm('替换当前提示词？'))return;
+      if(i!=null)hydrateTags(list[i].tags);
       p.value=text;updatePrompt();modal.close();p.focus()
     });
     tools.append(use,button('插入',null,()=>{modal.close();insert((p.value?' ':'')+text)}));
     if(i!=null)tools.append(button('移除收藏',null,()=>{if(confirm('移除这条收藏？')){list.splice(i,1);saveShelf(list);render()}}));
     row.append(node('strong','',title),node('p','',text),tools);rows.append(row)
    }
-   list.forEach((item,i)=>add('我的收藏',item.text,i));
+   list.forEach((item,i)=>add(['我的收藏',item.tags?.Shot,item.tags?.Style].filter(Boolean).join(' · '),item.text,i));
    recipes.forEach(([name,txt,move])=>add(name,txt+(video()?move:'')));
    if(!rows.childElementCount)rows.append(node('p','','未找到匹配的提示词'))
   }
@@ -400,6 +517,7 @@ function toast(message){
  }
  async function submit(){
    if(busy||pending||updating)return;
+   dismissTags();
    if(sessionStorage.getItem(jobKey)){return track(JSON.parse(sessionStorage.getItem(jobKey)))}
    err('');
    const v=video(),k=kind,rev=revision,files=refs.slice();
@@ -426,7 +544,9 @@ function toast(message){
      if(mode==='edit'||mode==='extend')data.video_mode=mode;
      if(el('Res').value.trim())data.resolution=el('Res').value.trim()
    }
-   if(el('Extra').value.trim())data.extra=el('Extra').value.trim();
+   const tags=currentTags();
+   const extra=[el('Extra').value.trim(),tags.Shot&&'镜头运动：'+tags.Shot,tags.Style&&'视觉风格：'+tags.Style].filter(Boolean);
+   if(extra.length)data.extra=extra.join('，');
    if(el('Timeout').value)data.timeout=+el('Timeout').value;
    freeze(true,'正在准备素材');
    if(matchMedia('(max-width:780px)').matches)el('Screen').scrollIntoView({behavior:'smooth',block:'center'});
@@ -457,13 +577,13 @@ function toast(message){
  defaults();window.applyPrefs=()=>{defaults();settings()};
  const draftKey='mv.draft.v1';
  function persist(){
-   sessionStorage.setItem(draftKey,JSON.stringify({kind,aspectRatio:ratio,prompt:p.value,sec:el('Sec').value,extra:el('Extra').value,res:el('Res').value,mode,files:refs.length}))
+   sessionStorage.setItem(draftKey,JSON.stringify({kind,tags:selectedTags,aspectRatio:ratio,prompt:p.value,sec:el('Sec').value,extra:el('Extra').value,res:el('Res').value,mode,files:refs.length}))
  }
  window.addEventListener('pagehide',persist);
  try{
    const d=JSON.parse(sessionStorage.getItem(draftKey)||'null');
    if(d){
-     kind=d.kind;if(d.aspectRatio)ratio=validRatio(d.aspectRatio);p.value=d.prompt;el('Extra').value=d.extra;
+     hydrateTags(d.tags);kind=d.kind;if(d.aspectRatio)ratio=validRatio(d.aspectRatio);p.value=d.prompt;el('Extra').value=d.extra;
      el('Range').value=d.sec;el('Sec').value=el('Range').value;el('Res').value=d.res;
      updatePrompt();
      if(d.files){
