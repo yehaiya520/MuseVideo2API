@@ -80,14 +80,24 @@ def serve():
             proof.unlink()
         return JSONResponse({"key":CFG.api_key},headers={"Cache-Control":"no-store"})
     launch_lock=threading.Lock()
+    from random_prompt import attach
+    attach(app,auth,SERVER)
     @app.get('/studio-extension-path',include_in_schema=False)
     def extension_path(_=Depends(auth)):
         folder=ENGINE/'extension'
         return {'path':str(folder) if (folder/'manifest.json').is_file() else ''}
+    from reply_stream import install as install_replies
+    install_replies(upstream)
+    from continuation import install as install_continuation
+    install_continuation(upstream)
+    from chat_documents import attach_documents
+    attach_documents(app,auth)
+    from studio_update import VERSION, attach_updates
+    attach_updates(app,upstream,auth,ROOT,SERVER,ADDRESS,desktop=False)
     import uvicorn
     from fastapi.staticfiles import StaticFiles
     @app.get('/studio-id',include_in_schema=False)
-    def instance():return {'app':identity,'studio':'2.1.1','delivery':delivery_status,'ffmpeg':bool(shutil.which('ffmpeg'))}
+    def instance():return {'app':identity,'studio':VERSION,'delivery':delivery_status,'ffmpeg':bool(shutil.which('ffmpeg'))}
     class StudioFiles(StaticFiles):
         async def get_response(self,path,scope):
             response=await super().get_response(path,scope)
@@ -102,12 +112,12 @@ def child(args,out):
     return subprocess.Popen([str(BIN/'python.exe'),str(ROOT/'host.py'),*args],cwd=ROOT,stdin=subprocess.DEVNULL,stdout=out,stderr=subprocess.STDOUT,creationflags=subprocess.CREATE_NO_WINDOW)
 def supervise():
     os.environ["PYTHONUTF8"]="1"
-    marker=ENGINE/'data'/'.installed_sha'
+    marker=SERVER/'mv-restart'
     while True:
         before=marker.stat().st_mtime_ns if marker.is_file() else None
         with (SERVER/'service.log').open('ab') as out:rc=child(['serve'],out).wait()
         if rc!=0 or not marker.is_file() or marker.stat().st_mtime_ns==before:break
-        log('更新完成，重启服务。')
+        log('MuseVideo2API 更新完成，重新加载工作台。')
         time.sleep(.6)
 def shortcut():
     code=r"""$ErrorActionPreference='Stop'

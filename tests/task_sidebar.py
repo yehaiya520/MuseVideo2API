@@ -1,0 +1,121 @@
+"""Check the task inspector in Chrome with an isolated, fixed local calendar."""
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+import sys
+from urllib.parse import urlsplit
+
+from playwright.sync_api import sync_playwright
+
+
+def run(root, capture=None):
+    now = datetime(2026, 12, 28, 15, tzinfo=timezone(timedelta(hours=8)))
+    turns, errors = [], []
+    def turn(days, hour, minute, title, summary, account='A'):
+        at = (now - timedelta(days=days)).replace(hour=hour, minute=minute)
+        turns.append(dict(time=int(at.timestamp()*1000), kind='chat', prompt=title,
+                          answer=summary, nativeSummary=summary, account=account, attachments=[]))
+
+    turn(0, 14, 15, '查找打开通道方法', 'Checked reference video and created options')
+    turn(0, 14, 10, '查 Muse 视频参考视频能力', '查阅参考资料，核实参考视频支持', 'B')
+    turn(0, 13, 34, '详查视频参数生成能力', 'Built Muse Video reference video checker page')
+    turn(3, 8, 50, '读取音频验收时间轴文件', '读取音频验收时间轴文件')
+    turn(4, 8, 50, '重跑夏日短片', '准备了两个短片选项', 'B')
+    turn(5, 20, 44, '生成夏日短片', '生成并保存了短片')
+    turn(5, 20, 42, '核实视频大模型名称', 'Verified model name from memory')
+    turn(5, 20, 40, '核实视频大模型和音频传递', 'Found 11 memory results for video model name')
+    turn(5, 20, 38, '检查文件', 'A'*300)
+    remote = []
+    def route(r):
+        path = urlsplit(r.request.url).path
+        if path.startswith('/studio/'):
+            f = root/'public'/(path.split('/')[-1] or 'index.html')
+            if f.is_file():
+                return r.fulfill(path=str(f))
+        r.fulfill(json=dict(tasks=remote, accounts=[], config={}, paths={}, media=[], studio='2.3.1'))
+
+    with sync_playwright() as pw:
+        b = pw.chromium.launch(channel='chrome', headless=True)
+        p = b.new_page(viewport=dict(width=1440, height=826), timezone_id='Asia/Shanghai',
+                       device_scale_factor=1.5, reduced_motion='reduce')
+        p.clock.set_fixed_time(now)
+        p.route('**/*', route)
+        p.on('pageerror', lambda exc: errors.append(str(exc)))
+        p.set_default_timeout(4500)
+        p.goto('http://127.0.0.1:18610/studio/')
+        p.click('[data-t=chat]')
+        p.wait_for_selector('.mc-activity')
+        p.evaluate("""async rows=>{
+            const db=await new Promise(ok=>{const req=indexedDB.open('mv-main-conversation');req.onsuccess=()=>ok(req.result)});
+            const tx=db.transaction('turns','readwrite');
+            for (const row of rows)tx.objectStore('turns').put(row);
+            await new Promise(ok=>tx.oncomplete=ok);db.close()
+        }""", turns)
+        p.reload()
+        p.click('[data-t=chat]')
+        p.wait_for_selector('.mc-wire.online')
+        days = p.locator('.mc-day')
+        assert days.all_text_contents() == ['今天','Dec 25','Dec 24','Dec 23']
+        assert p.locator('.mc-task time').all_text_contents()[:4] == ['14:15','14:10','13:34','8:50']
+        assert p.locator('.mc-task-icon.research').count() >= 2
+        p.locator('.mc-task').first.hover()
+        if capture:
+            p.locator('.mc-side').screenshot(path=str(capture/'task-open.png'))
+        for i in (1,2,3):
+            days.nth(i).locator('svg').click()
+            assert days.nth(i).get_attribute('aria-expanded') == 'false'
+        assert p.locator('.mc-task:visible').count() == 3
+        if capture:
+            p.locator('.mc-side').screenshot(path=str(capture/'task-folded.png'))
+        p.reload()
+        p.click('[data-t=chat]')
+        p.wait_for_selector('.mc-wire.online')
+        assert p.locator('.mc-task:visible').count() == 3
+        days.nth(1).press('Enter')
+        assert p.locator('.mc-task:visible').count() == 4
+        days.nth(2).press('Space')
+        assert p.locator('.mc-task:visible').count() == 5
+        p.locator('.mc-task').first.click()
+        p.wait_for_selector('.mc-detail[open]')
+        p.keyboard.press('Escape')
+        p.locator('.mc-rail button').nth(2).click()
+        p.get_by_role('button',name='账号 · B',exact=True).click()
+        assert days.all_text_contents() == ['今天','Dec 24']
+        assert p.locator('.mc-task:visible').count() == 2
+        p.locator('.mc-activity>button').first.click()
+        remote.append(dict(id='previous',prompt='上年任务',kind='video',created_at=now.replace(year=2025).timestamp(),
+                           status='completed', account='B',mv_activity={
+                               'title':'核实视频尺寸','steps':['已开始','读取尺寸','子智能体 01','核对时长'],
+                               'details':[dict(index=1,label='读取尺寸',body='实测尺寸为 720×960。'),
+                                          dict(index=3,label='核对时长',body='共 15 秒。')]}))
+        p.click('.mc-side-close')
+        p.locator('.mc-shortcuts button').first.click()
+        p.wait_for_selector('.mc-day[data-day="2025-12-28"]')
+        assert days.last.inner_text() == 'Dec 28, 2025'
+        assert days.nth(3).get_attribute('aria-expanded') == 'false'
+        days.nth(3).click()
+        for width, height in [(1030,720),(390,750),(320,480),(760,360)]:
+            p.set_viewport_size(dict(width=width,height=height))
+            assert p.eval_on_selector('.mc-activity','e=>e.clientWidth>=e.scrollWidth && e.clientHeight>105')
+            p.locator('.mc-task').last.click()
+            p.wait_for_selector('.mc-detail[open]')
+            step=p.locator('.mc-steps button').nth(1)
+            assert step.locator('.mc-step-label').inner_text()=='读取尺寸'
+            assert step.inner_text().count('读取尺寸')==1
+            step.click()
+            if width>690:
+                assert '720×960' in p.inner_text('.mc-summary')
+                p.locator('.mc-steps button').nth(2).click()
+                assert '15 秒' in p.inner_text('.mc-summary') and '720×960' not in p.inner_text('.mc-summary')
+            else:
+                assert 'SUBAGENT 01' in p.inner_text('.mc-steps')
+                assert step.get_attribute('aria-expanded')=='true'
+                assert '720×960' in step.inner_text()
+            p.keyboard.press('Escape')
+        assert not errors,errors
+        b.close()
+        print('OK sidebar',root)
+
+
+if __name__=='__main__':
+    run(Path(sys.argv[1]) if len(sys.argv)>1 else Path(__file__).resolve().parents[1],
+        Path(sys.argv[2]) if len(sys.argv)>2 else None)

@@ -48,25 +48,25 @@ function bind(el,action){
 const control=(label,action)=>bind(make('button',label),action);
 const note=t=>{$('feedback').textContent=t};
 let jobs=[],people=[],works=[],epoch=0;
-const runState={completed:'已完成',succeeded:'已完成',failed:'失败',queued:'等待账号',error:'失败'};
+const runState={completed:'已完成',cancelled:'已取消',failed:'失败',queued:'等待账号',error:'失败'};
 function row(title,subtitle){
  const panel=make('article','','card'),top=make('div','','row'),text=make('div'),tools=make('div','','actions');
  text.append(make('strong',title),make('small',subtitle));top.append(text,tools);panel.append(top);return {panel,tools}
 }
 function drawJobs(){
  const query=$('findTask').value.toLowerCase().trim(),status=$('filterTask').value;
- const list=jobs.filter(t=>(!status||t.status===status||status==='completed'&&t.status==='succeeded')&&(t.id+' '+t.prompt).toLowerCase().includes(query));
+ const list=jobs.filter(t=>(!status||mvTaskState(t.status)===status)&&(t.id+' '+t.prompt).toLowerCase().includes(query));
  const box=$('jobRows');box.replaceChildren();
  if(!list.length)box.append(make('p','没有符合条件的任务'));
  for(const t of list){
-  const active=['processing','queued'].includes(t.status);
-  const title=(t.kind==='video'?'视频':'图片')+' · '+(active?mvStage(t)[0]:(runState[t.status]||t.status));
+  const active=mvActive(t.status);
+  const title=(t.kind==='video'?'视频':'图片')+' · '+(active?mvStage(t)[0]:(runState[mvTaskState(t.status)]||t.status));
   const {panel,tools}=row(title,[stamp(t.created_at),'第 '+(t.attempt||1)+' 次尝试',t.total_elapsed?mvElapsed(t.total_elapsed):''].filter(Boolean).join('   ·   '));
   panel.append(make('p',t.prompt),make('small',t.id));
   if(t.error)panel.append(make('p',String(t.error)));
   if(active||t.result?.url)tools.append(control(active?'继续查看':'预览作品',()=>{goTab('studio');window.openJob(t)}));
   tools.append(control('复制提示词',()=>copy(t.prompt)));
-  if(!active)tools.append(control('删除记录',async()=>{
+  if(!active&&mvTaskState(t.status)!=='unknown')tools.append(control('删除记录',async()=>{
    if(!confirm('仅删除此条记录，保留媒体文件？'))return;
    await api('/admin/tasks/'+encodeURIComponent(t.id),{method:'DELETE'});await refresh()
   }));
@@ -143,6 +143,7 @@ function goTab(name){
  $('reloadView').hidden=name==='chat';
  document.querySelectorAll('video').forEach(v=>v.pause());
  if(studio){window.mvRecent();window.mvStatus()}else refresh();
+ window.mvConversation?.(name==='chat');
  scrollTo(0,0)
 }
 bind($('reloadView'),refresh);
@@ -159,11 +160,11 @@ bind($('rotate'),async()=>{
  if(!confirm('旧密钥会立即失效，其他客户端需要重新连接。继续吗？'))return;
  const d=await post('/admin/apikey/rotate');localStorage.setItem('muse2api_key',d.api_key);toast('本机密钥已重置')
 });
-const pref=JSON.parse(localStorage.getItem('mv.preferences')||'{}');
-$('prefKind').value=pref.kind||'video';$('prefRatio').value=pref.aspectRatio||'auto';$('prefTime').value=pref.time||5;$('prefMode').value=pref.mode||'ref';
+const pref=mvPreferences();
+$('prefKind').value=pref.kind||'video';$('prefRatio').value=pref.aspectRatio||'auto';$('prefTime').value=pref.timeMode?pref.time:'';$('prefMode').value=pref.mode||'ref';
 $('preferences').onsubmit=e=>{
  e.preventDefault();
- localStorage.setItem('mv.preferences',JSON.stringify({kind:$('prefKind').value,aspectRatio:$('prefRatio').value,time:+$('prefTime').value,mode:$('prefMode').value}));
+ localStorage.setItem('mv.preferences',JSON.stringify({kind:$('prefKind').value,aspectRatio:$('prefRatio').value,timeMode:true,time:$('prefTime').value||'',mode:$('prefMode').value}));
  window.applyPrefs();toast('已保存创作偏好')
 };
 $('queueForm').onsubmit=async e=>{
@@ -172,51 +173,4 @@ $('queueForm').onsubmit=async e=>{
 };
 $('exampleCode').textContent="import os, requests\nbase = '"+apiRoot+"'\nheaders = {'Authorization': 'Bearer ' + os.environ['MUSE_API_KEY']}\nr = requests.post(base + '/videos', headers=headers,\n    json={'prompt':'一只纸船漂过湖面', 'duration':5}, timeout=60)\nr.raise_for_status()\njob = r.json()['id']\nprint(requests.get(base + '/videos/' + job, headers=headers, timeout=20).json())";
 bind($('copyExample'),()=>copy($('exampleCode').textContent));
-const historyTurns=[];
-$('clearChat').onclick=()=>{historyTurns.length=0;$('talk').replaceChildren();$('ask').reset()};
-$('ask').onsubmit=async e=>{
- e.preventDefault();
- const button=$('ask').querySelector('.primary'),text=$('question').value.trim(),file=$('picture').files[0];
- if(!text||button.disabled)return;
- button.disabled=true;$('clearChat').disabled=true;note('等待回复…');
- try{
-  let content=text;
-  if(file){
-   if(file.size>10*1024**2)throw Error('对话图片上限为 10 MiB');
-   const url=await new Promise((resolve,reject)=>{const r=new FileReader();r.onload=()=>resolve(r.result);r.onerror=()=>reject(Error('图片读取失败'));r.readAsDataURL(file)});
-   content=[{type:'text',text},{type:'image_url',image_url:{url}}]
-  }
-  const d=await post('/v1/chat/completions',{model:'muse-spark',messages:[...historyTurns.slice(-10),{role:'user',content}],stream:false});
-  const reply=d.choices?.[0]?.message?.content;if(!reply)throw Error('未收到回复');
-  historyTurns.push({role:'user',content:text},{role:'assistant',content:reply});
-  $('talk').append(make('p',text),make('p',reply));$('talk').scrollTop=$('talk').scrollHeight;$('ask').reset();note('')
- }catch(ex){toast(ex.message);note('')}finally{button.disabled=false;$('clearChat').disabled=false}
-};
-async function version(){
- const d=await api('/admin/update/check?force=true');
- $('version').textContent='当前服务 '+d.local_version+' · '+(d.has_update?'有可用更新':d.up_to_date?'已是最新版本':'无法确认远端版本');return d
-}
-bind($('checkVersion'),version);
-bind($('mvUpgrade'),async()=>{
- if(updating||!$('mvBusy').hidden||$('ask').querySelector('.primary').disabled)return toast('请先等待任务完成');
- const msg=$('updateMsg');msg.hidden=false;updating=true;msg.textContent='检查服务版本…';
- try{
-  const v=await version();if(!v.has_update||!v.remote_commit){msg.textContent=$('version').textContent;return}
-  if(!confirm('从生成服务的代码仓库更新到 '+v.remote_version+' 并重启？工作台源码需另外更新。')){msg.hidden=true;return}
-  const list=(await api('/admin/tasks?limit=200')).tasks;
-  if(list.some(t=>['processing','queued'].includes(t.status)))throw Error('有任务正在执行，请稍后再试');
-  msg.textContent='正在更新生成服务…';
-  const r=await post('/admin/update/upgrade',{restart:true});if(!r.ok)throw Error('更新未完成');
-  for(let i=0;i<55;i++){
-   await new Promise(done=>setTimeout(done,i===0?3500:1400));
-   try{
-    const info=await api('/studio-id'),installed=await api('/admin/update/check');
-    if(r.installed_sha&&(!installed.local_sha||!r.installed_sha.startsWith(installed.local_sha)))continue;
-    msg.textContent='服务已重启 · '+(info.delivery==='v2'?'送达检测已开启':'原生兼容模式');await refresh();return
-   }catch{}
-  }
-  throw Error('尚未确认重启，请检查本机服务')
- }catch(e){msg.textContent=e.message}finally{updating=false}
-});
-$('updateMsg').onclick=()=>{if(!updating)$('updateMsg').hidden=true};
 setInterval(()=>{if(!document.hidden&&!updating&&['tasks','cookie'].includes(tabName))refresh()},5000);

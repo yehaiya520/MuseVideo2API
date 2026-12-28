@@ -162,3 +162,10 @@ main{padding-block:clamp(16px,2vw,34px) 40px}
 .monitor{top:calc(var(--barHeight,66px) + 14px)}
 @media(max-width:1190px){.bar{gap:8px 15px;height:auto;flex-wrap:wrap;padding-block:9px}#mainTabs{order:3;flex:0 0 100%}#mainTabs button{font-size:13px;padding:8px 13px}}
 @media(max-width:760px){#mainTabs button{padding:8px 10px}.bar{gap:6px 9px}#mvUpgrade{font-size:11px;padding:6px 7px}}
+
+#mvTime .mvline{flex-wrap:wrap;row-gap:6px}
+#mvTime #mvPresets{display:flex;flex-wrap:wrap;gap:3px}
+#mvTime #mvRange.automatic{opacity:.45}
+#mvSec::placeholder{font-size:12px;color:var(--lav)}
+
+#mvSec:placeholder-shown+.mv-sec-unit{display:none}

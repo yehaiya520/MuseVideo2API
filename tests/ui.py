@@ -8,6 +8,9 @@ root=Path(__file__).resolve().parents[1]
 capture='--screenshots' in sys.argv
 def run():
     posts=[]
+    task={'progress':40,'status':'processing','kind':'video','attempt':1}
+    statuses=['running','in_progress','queued','success','done','canceled','error']
+    records=[dict(id=str(i),kind='video',status=v,prompt='demo '+v,created_at=100+i) for i,v in enumerate(statuses)]
     errors=[]
     def route(r):
         path=urlsplit(r.request.url).path
@@ -18,7 +21,8 @@ def run():
             posts.append(r.request.post_data_json)
             return r.fulfill(json={'id':'demo'})
         if path=='/v1/videos/demo':
-            return r.fulfill(json={'progress':40,'status':'processing','kind':'video','attempt':1})
+            return r.fulfill(json=task)
+        if path=='/admin/tasks':return r.fulfill(json={'tasks':records})
         if path=='/readyz':return r.fulfill(json={'accounts':1})
         return r.fulfill(json={'media':[],'accounts':[],'tasks':[],'config':{},'paths':{},'queue_timeout':3600,'studio':'2.1.1','delivery':'v2','ffmpeg':True})
     with sync_playwright() as pl:
@@ -28,6 +32,12 @@ def run():
         p=c.new_page()
         p.set_default_timeout(5000)
         p.on('pageerror',lambda e: errors.append(str(e)))
+        p.add_init_script('''if(!sessionStorage.qa){
+            localStorage['mv.preferences']='{';
+            localStorage['mv.chat.memory']='{"brief":12}';
+            sessionStorage['mv.job']='{"trace":0}';
+            sessionStorage.qa='1'
+        }''')
         p.goto('http://127.0.0.1:18610/studio/')
         p.wait_for_selector('#mvOnline.ok')
         p.click('#mvUse')
@@ -47,6 +57,16 @@ def run():
                 assert p.is_visible('#'+('studioMain' if name=='studio' else name))
                 assert p.evaluate('document.body.scrollWidth')<=w,(name,w)
         p.set_viewport_size({'width':1440,'height':884})
+        p.click('[data-t=tasks]')
+        p.wait_for_selector('#jobRows article')
+        for status,count in [('processing',2),('completed',2),('failed',1),('cancelled',1),('queued',1)]:
+            p.select_option('#filterTask',status)
+            assert p.locator('#jobRows article').count()==count
+            if status in ('queued','processing'):
+                assert '删除记录' not in p.inner_text('#jobRows')
+        p.click('[data-t=settings]')
+        p.locator('#preferences').evaluate('e=>e.requestSubmit()')
+        p.click('[data-t=studio]')
         p.click('#mvPresets button[value="5"]')
         p.click('#mvGo')
         p.keyboard.press('Control+Enter')
@@ -56,6 +76,14 @@ def run():
         assert len(posts)==1 and posts[0]['duration']==5 and 'aspect_ratio' not in posts[0]
         if capture:
             p.locator('.monitor').screenshot(path=str(root/'docs/progress.png'))
+        assert p.input_value('#prefTime')==''
+        task.update(status='done',result={})
+        p.get_by_role('button',name='继续查询',exact=True).wait_for()
+        assert p.evaluate('JSON.parse(sessionStorage["mv.job"]).id')=='demo'
+        task.update(status='canceled')
+        p.get_by_role('button',name='继续查询',exact=True).click()
+        p.locator('#mvError').filter(has_text='任务已取消').wait_for()
+        assert len(posts)==1 and not p.evaluate('sessionStorage["mv.job"]')
         assert not errors,errors
         print('40 viewport/page checks, prompt shelf, submit, reload and deduplication OK')
         b.close()

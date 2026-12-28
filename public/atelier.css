@@ -250,3 +250,18 @@ body>header .bar{height:100%;gap:12px;flex-direction:column;align-items:stretch;
  #mvTools .mvPill button{padding:0 7px;gap:4px}
 }
 @media(min-width:781px) and (max-height:840px){#mvPrompt{min-height:64px}#mvTools{margin-top:8px}}
+#mvExample{gap:4px;color:#ccbaff;font-weight:550}
+#mvExample:not(:disabled):hover{color:#f3edff}
+#mvUndoIdea{color:#92dcd4}
+#mvExample:disabled{opacity:.62;cursor:wait}
+@media(max-width:420px){#mvBookmark{margin-right:0}.mvline:has(#mvExample)>div{gap:9px}}
+
+#mvMore>summary{width:fit-content;list-style-position:inside}
+#mvMore>.mvline{align-items:flex-end}
+#mvMore .mvTimeoutField{display:block;flex:1;min-width:0;margin-top:8px}
+#mvMore .mvTimeoutHead{display:flex;align-items:center;justify-content:space-between;gap:2px}
+#mvMore .mvTimeoutHead label{flex:none;margin:0;white-space:nowrap}
+#mvResetTimeout{display:inline-flex;align-items:center;gap:3px;padding:2px 7px;border-radius:999px;font-size:11px;line-height:16px;color:#cec0ff;background:#292439;border:1px solid #504568;white-space:nowrap}
+#mvResetTimeout:hover{background:#3a3053;border-color:#9e87db;color:#f5efff}
+#mvResetTimeout:active{background:#493967}
+@media(max-width:360px){#mvResetTimeout svg{display:none}#mvResetTimeout{padding-inline:5px}}
