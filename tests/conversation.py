@@ -368,14 +368,14 @@ def run(root, capture=None):
         p.press('.mc textarea','Enter')
         p.fill('.mc textarea','背景清晨')
         p.click('.mc-bar .send')
-        p.wait_for_function("document.querySelectorAll('.mc-follow').length===2&&!document.querySelector('.mc-follow small')",timeout=6000)
+        p.wait_for_function("document.querySelectorAll('.mc-follow').length===2&&!document.querySelector('.mc-follow>small')",timeout=6000)
         assert [x['text'] for x in extras]==['接下来再讨论','背景清晨']
         p.fill('.mc textarea','下一条草稿')
         p.reload()
         p.wait_for_selector('.mc-progress')
         p.wait_for_selector('.mc.mc-poses-ready[data-mascot=video]')
         assert p.input_value('.mc textarea')=='下一条草稿'
-        assert p.locator('.mc-follow').count()==2 and not p.locator('.mc-follow small').count()
+        assert p.locator('.mc-follow').count()==2 and not p.locator('.mc-follow>small').count()
         state['job']='stale'
         p.locator('.mc-progress').filter(has_text='已换号').wait_for(timeout=6000)
         assert not p.locator('.mc-live-reply').count()
@@ -383,7 +383,7 @@ def run(root, capture=None):
         p.press('.mc textarea','Enter')
         assert len(extras)==2
         state['job']='rotated'
-        p.wait_for_function("document.querySelectorAll('.mc-follow').length===3&&!document.querySelector('.mc-follow small')",timeout=9000)
+        p.wait_for_function("document.querySelectorAll('.mc-follow').length===3&&!document.querySelector('.mc-follow>small')",timeout=9000)
         assert len(extras)==3 and state['last_channel']=='/studio-chat/next-media/continue'
         state['job']='completed'
         p.wait_for_selector('.mc-row:last-child .mc-actions')
@@ -435,7 +435,7 @@ def run(root, capture=None):
         state['job']='final'
         p.locator('.mc-row a[download][href*="bamboo"]').wait_for(timeout=6000)
         p.locator('.mc-task').filter(has_text='竹影交付').wait_for()
-        assert not p.locator('.mc-follow small').count()
+        assert not p.locator('.mc-follow>small').count()
         assert extras[-1]['text']=='保留林间薄雾'
         state['job']='completed'
         p.click('.mc-side-close')
@@ -632,6 +632,8 @@ def run(root, capture=None):
         p.reload()
         p.wait_for_selector('.mc [data-act=send]:enabled')
         group=p.get_by_role('group',name='素材 3 · two.mp4')
+        group.hover()
+        group.get_by_role('button',name='素材 3 操作').click()
         group.get_by_text('续拍',exact=True).click()
         assert p.input_value('#mcMode')=='extend'
         assert p.locator('.mc-quote [aria-label="播放视频 two.mp4"]').count()==1
@@ -688,8 +690,11 @@ def run(root, capture=None):
         p.press('.mc textarea','Enter')
         p.set_input_files('.mc input[type=file]',attachments[-1])
         p.click('.mc-bar .send')
-        p.wait_for_function("document.querySelectorAll('.mc-follow').length===3&&!document.querySelector('.mc-follow small')",timeout=9000)
+        # File metadata is also rendered as small text. Only top-level status
+        # lines indicate that an acknowledgement is still outstanding.
+        p.wait_for_function("document.querySelectorAll('.mc-follow').length===3&&!document.querySelector('.mc-follow>small')",timeout=9000)
         assert len(posts)==n and p.is_visible('.mc-progress')
+        assert p.locator('.mc-follow .mc-file small').count()>=1
         assert [x['text'] for x in extras]==['写一首爱情小诗','  换这件衣服。\n镜头再近一点  ','']
         assert state['last_channel']=='/studio-chat/test-media/append-files'
         assert [f['name'] for f in extras[1]['files']]==[a['name'] for a in attachments]
@@ -701,7 +706,7 @@ def run(root, capture=None):
         p.set_input_files('.mc input[type=file]',attachments[-1])
         p.fill('.mc textarea','使用这份文件')
         p.press('.mc textarea','Enter')
-        p.locator('.mc-follow small').filter(has_text='重启').get_by_role('button').click()
+        p.locator('.mc-follow>small').filter(has_text='重启').get_by_role('button').click()
         assert p.input_value('.mc textarea')=='使用这份文件'
         assert p.locator('.mc-strip>div').count()==1 and len(extras)==3
         p.locator('.mc-strip>div button').last.click()

@@ -252,8 +252,8 @@
  function media(a,small=false,lazy=false){
    if(a.kind==='document'||(small&&a.kind==='audio'))return node('span','',a.name);
    const m=node(a.kind==='image'?'img':a.kind);
-   if(lazy&&a.kind==='image')m.loading='lazy';
-   m.preload=lazy?'none':'metadata';m.alt=a.name;m.controls=!small;m.playsInline=true;
+   if(lazy&&(a.kind==='image'||small))m.setAttribute('loading','lazy');
+   m.preload=lazy&&!small?'none':'metadata';m.alt=a.name;m.controls=!small;m.playsInline=true;
    m.onerror=()=>m.replaceWith(node('span','mc-hint','附件无法预览'));
    if(a.kind==='video')m.addEventListener('loadedmetadata',()=>{
      if(Number.isFinite(m.duration)){lengths.set(m.src,m.duration);if(loaded&&plan().k==='extend')update()}
@@ -265,10 +265,10 @@
    m.src=url(a);return m
  }
  q('dialog').onclick=()=>q('dialog').close();
- function attachmentThumb(a){
+ function attachmentThumb(a,sent=false,lazy=false){
    if(!['image','video'].includes(a.kind))return media(a,true);
-   const video=a.kind==='video',thumb=media(a,true);
-   const b=button((video?'播放视频 ':'预览图片 ')+a.name,()=>previewAttachment(a));
+   const video=a.kind==='video',thumb=media(a,true,lazy);
+   const b=button((video?'播放视频 ':'预览图片 ')+a.name,()=>previewAttachment(a,sent&&video?thumb:null));
    b.className='mc-thumb';b.setAttribute('aria-haspopup','dialog');
    thumb.setAttribute('aria-hidden','true');
    thumb.onerror=()=>{thumb.hidden=true;b.title=a.name+' · 暂无缩略图';if(!video)b.append('图片')};
@@ -276,7 +276,46 @@
    if(video)b.append(node('i','mc-play-mark'));
    return b
  }
- function previewAttachment(a){
+ // Group the display only. Never sort the stored array or use the visual
+ // position to identify a file (several references may have the same name).
+ function sentAttachments(host,assets,lazy,tools){
+   const gallery=node('div','mc-refs');
+   const groups={image:[],video:[],other:[]};
+   assets.forEach((a,i)=>{
+     const kind=['image','video'].includes(a.kind)?a.kind:'other';
+     groups[kind].push({a,i})
+   });
+   for(const [kind,group] of Object.entries(groups)){
+     for(let start=0;start<group.length;){
+       const left=group.length-start;
+       // Balance the last four photos as two pairs rather than a lone fourth.
+       const count=Math.min(left,kind==='image'&&left!==4?3:2);
+       const row=node('div','mc-ref-row '+kind);
+       row.style.setProperty('--cols',count);
+       for(const {a,i} of group.slice(start,start+count)){
+         const cell=node('div','mc-ref-cell'),item=node('div','mc-ref-item');
+         item.setAttribute('role','group');item.ariaLabel='素材 '+(i+1)+' · '+a.name;
+         const view=kind==='other'?attachmentView(a,lazy):attachmentThumb(a,true,lazy);
+         item.append(view);
+         if(tools){
+           const more=button('素材 '+(i+1)+' 操作',null,'dots'),menu=node('div');
+           more.className='mc-ref-more';
+           item.append(more);tools(menu,a,view.querySelector('video'));
+           menu.firstElementChild.autofocus=true;
+           popup(more,menu)
+         }else if(a.kind==='document'&&view.tagName==='SPAN')item.append(download(a));
+         cell.append(item);row.append(cell)
+       }
+       gallery.append(row);start+=count
+     }
+   }
+   host.append(gallery)
+ }
+ function attachmentView(a,lazy){
+   return a.kind==='document'&&a.file instanceof File&&Object.hasOwn(documentTypes,fileExt(a.name))&&
+     a.file.type===documentTypes[fileExt(a.name)]?originalCard(a):media(a,false,lazy)
+ }
+ function previewAttachment(a,source){
    closePreview();
    const video=a.kind==='video',d=node('dialog','mc-attachment-preview');
    const head=node('div','mc-attachment-head'),stage=node('div','mc-attachment-stage');
@@ -284,7 +323,12 @@
    name.title=a.name;head.append(name);d.ariaLabel=(video?'视频预览 ':'图片预览 ')+a.name;
    let zoom;
    if(video){
-     root.querySelectorAll('audio,video').forEach(v=>{if(!v.paused)v.pause()})
+     root.querySelectorAll('audio,video').forEach(v=>{if(!v.paused)v.pause()});
+     if(source){
+       const capture=button('取当前帧',async()=>{await frame(player);d.close()});
+       capture.disabled=true;player.onloadeddata=()=>{capture.disabled=false};
+       head.append(capture)
+     }
    }else{
      const toggle=()=>{
        const actual=stage.classList.toggle('actual');
@@ -304,6 +348,7 @@
    head.append(button('关闭预览',()=>d.close(),'close'));stage.append(player);d.append(head,stage);
    d.onclick=e=>{if(e.target===d)d.close()};
    d.onclose=()=>{
+     if(source?.isConnected&&player.readyState>=2)source.currentTime=player.currentTime;
      if(video){player.pause();player.onerror=null;player.removeAttribute('src');player.load()}
      d.remove()
    };
@@ -1198,7 +1243,8 @@
      bubble.append(choiceButtons({...f.question,chosen:f.question.options.indexOf(f.text)},()=>{}));
      el.classList.add('mc-exchange');el.append(bubble)
    }
-   for(const a of f.attachments||[]){
+   if(f.attachments?.length>1)sentAttachments(el,f.attachments,true);
+   else for(const a of f.attachments||[]){
      const part=['image','video'].includes(a.kind)?attachmentThumb(a):media(a,false,true);
      part.title=a.name;el.append(part)
    }
@@ -3029,7 +3075,9 @@
        target.append(button('修改',()=>reply(a,a.kind)),a.kind==='image'?button('生成视频',()=>reply(a,'video')):button('续拍',()=>reply(a,'extend')))
      }
      if(a.kind==='video')target.append(button('取当前帧',()=>frame(
-       [...body.querySelectorAll('video')].find(v=>v.src===player?.src)||player
+       // Two tiles can show different frames of the same File. Use the
+       // clicked player unless a live reply has already replaced its node.
+       player?.isConnected?player:[...body.querySelectorAll('video')].find(v=>v.src===player?.src)||player
      )));
      const link=node('a','','下载');link.href=url(a);link.download=a.name;target.append(link)
    }
@@ -3038,9 +3086,13 @@
      if(!groups.has(kind))groups.set(kind,[]);
      groups.get(kind).push({nodes,asset})
    }
-   for(const [i,a] of assets.entries()){
-     const player=a.kind==='document'&&a.file instanceof File&&Object.hasOwn(documentTypes,fileExt(a.name))&&
-       a.file.type===documentTypes[fileExt(a.name)]?originalCard(a):media(a,false,lazy);
+   if(mine&&assets.length>1){
+     sentAttachments(body,assets,lazy,(menu,a,player)=>{
+       menu.append(button('引用',()=>reply(a)));
+       assetTools(menu,a,player)
+     })
+   }else for(const [i,a] of assets.entries()){
+     const player=attachmentView(a,lazy);
      body.append(player);
      if(assets.length>1){
        const tools=node('div','mc-asset-tools');
