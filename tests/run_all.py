@@ -10,7 +10,7 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 TESTS = ('reply_test', 'native_layout', 'switch_test', 'handoff', 'handoff_ui', 'delivery_test', 'documents', 'prompts', 'continuation_test',
-         'late_clip', 'ui', 'directions', 'updates', 'deployment', 'restart_service', 'task_sidebar', 'task_owners', 'task_media',
+         'late_clip', 'ui', 'directions', 'updates', 'deployment', 'restart_service', 'task_sidebar', 'task_copy', 'task_owners', 'task_media',
          'task_load', 'media_resilience',
          'attachment_preview', 'preview_nav', 'studio_draft', 'chat_recovery', 'chat_stress', 'chat_choices', 'theme', 'mascot', 'voice_input', 'conversation')
 

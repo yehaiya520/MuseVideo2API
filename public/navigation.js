@@ -117,19 +117,33 @@ function buildCmd(baseUrl){
   return `python get_muse_cookie.py --base ${root} --key ${realKey || '你的API_KEY'} --label muse-01`;
 }
 
+async function writeClipboard(text){
+  try{
+    await navigator.clipboard.writeText(text);
+    return true;
+  }catch{
+    const focused = document.activeElement;
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.readOnly = true;
+    ta.style.cssText = 'position:fixed;left:0;top:0;opacity:0;pointer-events:none';
+    document.body.append(ta);
+    try{
+      ta.focus({preventScroll:true});
+      ta.select();
+      return document.execCommand('copy');
+    }catch{
+      return false;
+    }finally{
+      ta.remove();
+      focused?.focus({preventScroll:true});
+    }
+  }
+}
 async function copyText(v){
   if (!v) return toast('没有可复制的内容', 'warn');
-  try{
-    await navigator.clipboard.writeText(v);
-    toast('已复制到剪贴板', 'ok');
-  }catch(e){
-    const ta = document.createElement('textarea');   // 非 https 时的兜底
-    ta.value = v; ta.style.position = 'fixed'; ta.style.opacity = '0';
-    document.body.appendChild(ta); ta.select();
-    try { document.execCommand('copy'); toast('已复制到剪贴板', 'ok'); }
-    catch(_){ toast('复制失败，请手动选中复制', 'warn'); }
-    ta.remove();
-  }
+  if (await writeClipboard(v)) toast('已复制到剪贴板', 'ok');
+  else toast('复制失败，请手动选中复制', 'warn');
 }
 async function copyEl(id){ await copyText($(id).value); }
 async function copyKey(){ await copyText(realKey); }
@@ -600,6 +614,49 @@ let taskPage = 1;
 let taskPageSize = 20;
 let taskSortDesc = true;
 
+function taskPromptCell(item){
+  if (typeof item.prompt !== 'string' || !item.prompt.trim()) return '<span class="task-no-prompt">—</span>';
+  const text = esc(item.prompt);
+  return `<div class="task-prompt">
+    <span class="ellip" title="${text}">${text}</span>
+    <button type="button" class="task-copy" data-copy-id="${esc(item.id)}" title="复制提示词" aria-label="复制提示词">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <g><rect x="8" y="8" width="13" height="13" rx="3"/><path d="M15.5 5V4.5A2 2 0 0 0 13.5 2.5h-8a3 3 0 0 0-3 3v8a2 2 0 0 0 2 2H5"/></g>
+        <path d="m4.5 12.5 5 5 10-11"/>
+      </svg>
+    </button>
+  </div>`;
+}
+
+// The table refreshes in the background. Match feedback and focus by task, never by row number.
+let copiedTaskId = null, taskCopyTimer;
+function updateCopyButtons(focusId){
+  for (const button of $('taskBody').querySelectorAll('.task-copy')){
+    const copied = button.dataset.copyId === copiedTaskId;
+    button.classList.toggle('copied', copied);
+    button.title = copied ? '已复制' : '复制提示词';
+    if (button.dataset.copyId === focusId) button.focus({preventScroll:true});
+  }
+}
+$('taskBody').addEventListener('click', async event=>{
+  const button = event.target.closest('.task-copy');
+  if (!button) return;
+  const id = button.dataset.copyId;
+  const text = allTasks.find(item=>String(item.id)===id)?.prompt;
+  if (!text) return;
+  const ok = await writeClipboard(text);
+  clearTimeout(taskCopyTimer);
+  copiedTaskId = ok ? id : null;
+  updateCopyButtons();
+  if (!ok){
+    const prompt = button.previousElementSibling;
+    if (prompt.isConnected) window.getSelection()?.selectAllChildren(prompt);
+    return toast('复制失败，请手动复制提示词', 'warn');
+  }
+  toast('提示词已复制', 'ok');
+  taskCopyTimer = setTimeout(()=>{ copiedTaskId=null; updateCopyButtons(); },1800);
+});
+
 function updateTaskStats(ts){
   let done = 0, run = 0, queue = 0, fail = 0;
   for (const item of ts){
@@ -686,6 +743,7 @@ function renderTasks(){
     return;
   }
 
+  const focusId = document.activeElement?.dataset.copyId;
   $('taskBody').innerHTML = slice.map(item => {
     const norm = mvTaskState(item.status);
     const cls = norm === 'completed' ? 'ok' : norm === 'failed' ? 'bad'
@@ -703,7 +761,7 @@ function renderTasks(){
     return `<tr>
       <td class="mono"><b style="color:var(--text)">${esc(item.id)}</b>${item.account ? `<br><small>${esc(accountText)} · #${item.attempt || 1}</small>` : ''}</td>
       <td>${kindBadge}</td>
-      <td><span class="ellip" title="${esc(item.prompt)}">${esc(item.prompt)}</span></td>
+      <td>${taskPromptCell(item)}</td>
       <td><span class="badge ${cls}">${esc(norm==='processing'?mvStage(item)[0]:({queued:'排队中',failed:'失败',completed:'已完成',cancelled:'已取消'}[norm]||item.status))}</span></td>
       <td class="mono">${taskDuration(item)}</td>
       <td class="mono">${fmtTime(item.created_at)}</td>
@@ -711,6 +769,7 @@ function renderTasks(){
       <td>${['completed','failed','cancelled'].includes(norm)?`<button class="danger mini icon-btn" data-task-id="${esc(item.id)}" onclick="delTask(this.dataset.taskId)" title="删除" aria-label="删除"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/><path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"/></svg></button>`:'—'}</td>
     </tr>`;
   }).join('');
+  updateCopyButtons(focusId);
 }
 
 function onTaskFilterChange(){ taskPage = 1; renderTasks(); }
