@@ -67,6 +67,51 @@ def run():
         p.click('[data-t=settings]')
         p.locator('#preferences').evaluate('e=>e.requestSubmit()')
         p.click('[data-t=studio]')
+        # Hold a task response until another dialog has already opened.
+        p.evaluate('''()=>{
+          const request=window.fetch;
+          window.fetch=(url,...args)=>{
+            if(url==='/admin/tasks')return new Promise(resolve=>{
+              window.resolveJobs=()=>resolve(new Response(JSON.stringify({tasks:[]})))
+            });
+            return request(url,...args)
+          };
+          window.restoreFetch=()=>window.fetch=request
+        }''')
+        p.click('#mvTasks')
+        p.wait_for_function('!!window.resolveJobs')
+        p.click('#mvClose')
+        p.click('#mvPrompts')
+        p.evaluate('resolveJobs();restoreFetch()')
+        p.wait_for_selector('#mvBody .shelf')
+        assert '我的收藏' in p.inner_text('#mvBody')
+        p.click('#mvClose')
+        # Double-click an item, then select a second one while the first is
+        # loading. Never close a newly opened dialog or submit without refs.
+        p.evaluate('''()=>{
+          const request=window.fetch;
+          const image=()=>new Response(new Blob(['test']),{headers:{'content-type':'image/png'}});
+          window.fetch=(url,...args)=>{
+            if(url==='/first')return new Promise(resolve=>window.finishLoad=()=>resolve(image()));
+            if(url==='/second')return Promise.resolve(image());
+            return request(url,...args)
+          };
+          window.restoreFetch=()=>window.fetch=request;
+          for(const url of ['/first','/first','/second'])window.mvReuse({name:url.slice(1)+'.png',url,kind:'image'})
+        }''')
+        assert p.is_disabled('#mvGo')
+        p.keyboard.press('Control+Enter')
+        p.click('#mvPrompts')
+        p.evaluate('finishLoad()')
+        p.wait_for_selector('#mvGo:enabled')
+        assert p.is_visible('#mvModal') and not posts
+        assert p.locator('#mvRefs .thumb').evaluate_all('els=>els.map(e=>e.title)')==['预览 first.png','预览 second.png']
+        p.evaluate('restoreFetch()')
+        p.click('#mvClose')
+        p.once('dialog',lambda d:d.accept())
+        p.click('#mvClear')
+        assert not p.locator('#mvRefs .thumb').count()
+        assert '图片' in p.evaluate("mvStage({kind:'image',progress:50})[0]")
         p.click('#mvPresets button[value="5"]')
         p.click('#mvGo')
         p.keyboard.press('Control+Enter')

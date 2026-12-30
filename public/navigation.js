@@ -55,16 +55,16 @@ function row(title,subtitle){
 }
 function drawJobs(){
  const query=$('findTask').value.toLowerCase().trim(),status=$('filterTask').value;
- const list=jobs.filter(t=>(!status||mvTaskState(t.status)===status)&&(t.id+' '+t.prompt).toLowerCase().includes(query));
+ const list=jobs.filter(t=>(!status||mvTaskState(t.status)===status)&&(t.id+' '+t.prompt+' '+(t.account?mvOwners.text(t.account):'')).toLowerCase().includes(query));
  const box=$('jobRows');box.replaceChildren();
  if(!list.length)box.append(make('p','没有符合条件的任务'));
  for(const t of list){
   const active=mvActive(t.status);
   const title=(t.kind==='video'?'视频':'图片')+' · '+(active?mvStage(t)[0]:(runState[mvTaskState(t.status)]||t.status));
-  const {panel,tools}=row(title,[stamp(t.created_at),'第 '+(t.attempt||1)+' 次尝试',t.total_elapsed?mvElapsed(t.total_elapsed):''].filter(Boolean).join('   ·   '));
+  const {panel,tools}=row(title,[stamp(t.created_at),t.account&&mvOwners.text(t.account),'第 '+(t.attempt||1)+' 次尝试',t.total_elapsed?mvElapsed(t.total_elapsed):''].filter(Boolean).join('   ·   '));
   panel.append(make('p',t.prompt),make('small',t.id));
   if(t.error)panel.append(make('p',String(t.error)));
-  if(active||t.result?.url)tools.append(control(active?'继续查看':'预览作品',()=>{goTab('studio');window.openJob(t)}));
+  if(active||t.result?.url||t.data?.[0]?.url||t.video?.url||t.url)tools.append(control(active?'继续查看':'预览作品',()=>{goTab('studio');window.openJob(t)}));
   tools.append(control('复制提示词',()=>copy(t.prompt)));
   if(!active&&mvTaskState(t.status)!=='unknown')tools.append(control('删除记录',async()=>{
    if(!confirm('仅删除此条记录，保留媒体文件？'))return;
@@ -77,10 +77,10 @@ function drawPeople(){
  const q=$('findAccount').value.trim().toLowerCase();
  const box=$('users');box.replaceChildren();
  $('summary').textContent='共 '+people.length+' 个账号 · '+people.filter(a=>a.enabled).length+' 个启用 · '+people.filter(a=>a.video_cooldown_left>0).length+' 个视频冷却中';
- for(const a of people.filter(a=>(a.label+' '+a.id).toLowerCase().includes(q))){
+ for(const a of people.filter(a=>mvOwners.text(a.id).toLowerCase().includes(q))){
   const path='/admin/accounts/'+encodeURIComponent(a.id);
   const state=!a.enabled?'暂停':a.video_cooldown_left?'视频冷却':a.ok===false?'需检查':a.ok?'正常':'未验证';
-  const {panel,tools}=row((a.label||a.id)+' · '+state,'租约至 '+stamp(a.expires_at)+(a.expires_estimated?'（估算）':''));
+  const {panel,tools}=row(mvOwners.text(a.id)+' · '+state,'租约至 '+stamp(a.expires_at)+(a.expires_estimated?'（估算）':''));
   panel.append(make('small','24 小时内生成 '+(a.video_24h_count||0)+' 条视频 · 周用量 '+(a.quota?.weekly_used_pct!=null?a.quota.weekly_used_pct+'%':'待查询')));
   if(a.video_cooldown_left)panel.append(make('p','冷却至 '+stamp(a.video_cooldown_until)));
   if(a.note)panel.append(make('p',String(a.note).slice(0,220)));
@@ -91,8 +91,8 @@ function drawPeople(){
    }))
   }
   tools.append(control(a.enabled?'暂停':'启用',()=>patch({enabled:!a.enabled})),
-   control('改名',()=>{const name=prompt('账号标签',a.label||'');if(name!==null)return patch({label:name.trim()})}),
-   control('移除',async()=>{if(confirm('从本机移除此账号及其会话？')){await api(path,{method:'DELETE'});await refresh()}}));
+   control('改名',()=>{const name=prompt('账号别名（留空可清除）',mvOwners.alias(a));if(name!==null)return patch({label:name.trim()||a.id})}),
+   control('移除',async()=>{if(confirm('从本机移除 '+mvOwners.text(a.id)+' 及其会话？')){await api(path,{method:'DELETE'});await refresh()}}));
   box.append(panel)
  }
  if(!box.childElementCount)box.append(make('p',people.length?'未匹配到账号':'添加你自己的 Muse 账号即可开始创作。'))
@@ -102,7 +102,7 @@ function drawWorks(){
  for(const m of works.filter(m=>!filter||m.kind===filter)){
   const panel=make('article','','card'),v=m.kind==='video',preview=make(v?'video':'img');
   const url='/v1/media/'+encodeURIComponent(m.name);
-  if(v){preview.controls=true;preview.preload='none';if(m.thumbnail_url)preview.poster=new URL(m.thumbnail_url,location.origin).pathname}
+  if(v){preview.controls=true;preview.preload='none';if(m.thumbnail_url){try{const path=new URL(m.thumbnail_url,location.origin).pathname;if(path.startsWith('/v1/media/'))preview.poster=path}catch{}}}
   else{preview.loading='lazy';preview.alt=m.name}
   preview.src=url;
   const tools=make('div','','actions'),a=make('a','下载');a.href=url;a.download=m.name;
@@ -112,26 +112,36 @@ function drawWorks(){
  }
  if(!box.childElementCount)box.append(make('p','完成生成后，作品会出现在这里。'))
 }
+let refreshing=0;
 async function refresh(){
  const id=++epoch,page=tabName;
  const request={pool:'/admin/accounts',tasks:'/admin/tasks?limit=200',media:'/admin/media',settings:'/admin/generation-queue',cookie:'/readyz',docs:'/openapi.json'}[page];
  if(!request)return;
+ if(page==='tasks')mvOwners.refresh();
+ refreshing=id;
  try{
-  const data=await api(request);
+  const data=await api(request,{cache:'no-store',signal:AbortSignal.timeout(15000)});
   if(id!==epoch)return;
   note('');
-  if(page==='pool'){people=data.accounts;drawPeople()}
-  if(page==='tasks'){jobs=data.tasks;drawJobs()}
+  if(page==='pool'){people=data.accounts.filter(a=>a?.id);drawPeople()}
+  if(page==='tasks'){jobs=data.tasks.filter(t=>t?.id);drawJobs()}
   if(page==='media'){works=data.media;drawWorks()}
   if(page==='cookie')$('accountTotal').textContent='本机已启用 '+data.accounts+' 个账号';
   if(page==='docs')$('endpoints').textContent=Object.entries(data.paths||{}).filter(([k])=>k.startsWith('/v1/')).map(([k,m])=>Object.keys(m).join(' / ').toUpperCase()+'   '+k).join('\n');
   if(page==='settings'){
    $('queueWait').value=data.queue_timeout;
-   const info=await api('/studio-id');
+   const info=await api('/studio-id',{signal:AbortSignal.timeout(8000)});
+   if(id!==epoch)return;
    $('engineInfo').textContent='MuseVideo2API '+info.studio+' · '+(info.delivery==='v2'?'送达检测已开启':'原生兼容模式')+' · '+(info.ffmpeg?'媒体工具就绪':'未检测到 FFmpeg')
   }
- }catch(e){if(id===epoch)note(e.message)}
+ }catch(e){if(id===epoch)note(e.name==='TimeoutError'?'读取超时，可点击刷新重试。':e.message)}
+ finally{if(refreshing===id)refreshing=0}
 }
+window.addEventListener('mv-owners-updated',()=>{if(tabName==='tasks')drawJobs()});
+window.addEventListener('mv-pool-changed',()=>{
+ if(tabName==='pool')refresh();
+ if(tabName==='tasks')mvOwners.refresh(true)
+});
 function goTab(name){
  const nav=tabs.querySelector('[data-t="'+name+'"]');if(!nav)return;
  navOpen(false);tabName=name;note('');epoch++;
@@ -173,4 +183,4 @@ $('queueForm').onsubmit=async e=>{
 };
 $('exampleCode').textContent="import os, requests\nbase = '"+apiRoot+"'\nheaders = {'Authorization': 'Bearer ' + os.environ['MUSE_API_KEY']}\nr = requests.post(base + '/videos', headers=headers,\n    json={'prompt':'一只纸船漂过湖面', 'duration':5}, timeout=60)\nr.raise_for_status()\njob = r.json()['id']\nprint(requests.get(base + '/videos/' + job, headers=headers, timeout=20).json())";
 bind($('copyExample'),()=>copy($('exampleCode').textContent));
-setInterval(()=>{if(!document.hidden&&!updating&&['tasks','cookie'].includes(tabName))refresh()},5000);
+setInterval(()=>{if(!document.hidden&&!updating&&refreshing!==epoch&&['tasks','cookie'].includes(tabName))refresh()},5000);

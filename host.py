@@ -107,7 +107,10 @@ def serve():
             response.headers['Content-Security-Policy']="default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; script-src-attr 'unsafe-inline'; img-src 'self' blob: data:; media-src 'self' blob:; frame-ancestors 'none'; object-src 'none'; base-uri 'none'"
             return response
     app.mount('/studio',StudioFiles(directory=str(ROOT/'public'),html=True),name='studio')
-    uvicorn.run(app,host='127.0.0.1',port=PORT,access_log=False)
+    server=uvicorn.Server(uvicorn.Config(app,host='127.0.0.1',port=PORT,access_log=False))
+    if '--supervised' in sys.argv:
+        app.state.studio_server=server
+    server.run()
 def child(args,out):
     return subprocess.Popen([str(BIN/'python.exe'),str(ROOT/'host.py'),*args],cwd=ROOT,stdin=subprocess.DEVNULL,stdout=out,stderr=subprocess.STDOUT,creationflags=subprocess.CREATE_NO_WINDOW)
 def supervise():
@@ -115,9 +118,9 @@ def supervise():
     marker=SERVER/'mv-restart'
     while True:
         before=marker.stat().st_mtime_ns if marker.is_file() else None
-        with (SERVER/'service.log').open('ab') as out:rc=child(['serve'],out).wait()
+        with (SERVER/'service.log').open('ab') as out:rc=child(['serve','--supervised'],out).wait()
         if rc!=0 or not marker.is_file() or marker.stat().st_mtime_ns==before:break
-        log('MuseVideo2API 更新完成，重新加载工作台。')
+        log('正在重新启动 MuseVideo2API 后台服务。')
         time.sleep(.6)
 def shortcut():
     code=r"""$ErrorActionPreference='Stop'

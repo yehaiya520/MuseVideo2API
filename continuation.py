@@ -242,20 +242,32 @@ def install(api):
     attach_recovery(api)
     original_build, generate = api.build_video_prompt, api._run_generation
 
-    @wraps(original_build)
-    def build(req, kinds=None):
+    def describe(req, kinds):
         prompt = original_build(req, kinds)
-        requested = req.duration if req.duration is not None else req.seconds
-        if requested is None:
+        if req.duration is None and req.seconds is None:
             # Drop only the service-generated default. Keep user timing cues intact.
             default = f'时长严格为 {api.video_seconds(None)} 秒'
             prompt = prompt.replace(default, '时长按当前用户要求，未指定时由 Muse 根据内容自行决定', 1)
+        return prompt
+
+    @wraps(original_build)
+    def build(req, kinds=None):
         if (req.video_mode or '').strip().lower() not in ('extend','continue','续拍','延长'):
-            return prompt
+            return describe(req, kinds)
         if not kinds or 'video' not in kinds:
             from fastapi import HTTPException
             raise HTTPException(400, '请先添加续拍原视频。')
-        ext = Extension(prompt)
+        if kinds.count('video') != 1:
+            from fastapi import HTTPException
+            raise HTTPException(400, '请只保留一段续拍原片，避免接错视频。')
+        # Frame extraction happens later, subject to count and byte limits. Keep only
+        # text here, never the potentially large request or its data URLs in task history.
+        ordered = sorted(kinds, key=lambda k: k != 'video')
+        prompts = tuple(describe(req, ordered + ['image'] * n) for n in range(3))
+        ext = Extension(prompts[0])
+        ext.by_anchor_count = prompts
+        ext.auto_timeout = req.timeout is None
+        requested = req.duration if req.duration is not None else req.seconds
         ext.seconds = api.video_seconds(requested) if requested is not None else None
         return ext
 
@@ -265,14 +277,16 @@ def install(api):
             return generate(prompt,kind,timeout,*args,**kwargs)
         refs = list(kwargs['reference_images'])
         kinds = api._reference_kinds(refs)
-        source_index = kinds.index('video')
+        refs, kinds = api.videos_first(refs, kinds)
+        if prompt.auto_timeout:
+            timeout = max(900, timeout)
         report = kwargs.get('on_progress') or (lambda n: None)
         timing = getattr(kwargs.get('on_account'), '__self__', None)
         folder = Path(api.CFG.media_dir)
         folder.mkdir(parents=True,exist_ok=True)
         with tempfile.TemporaryDirectory(prefix='mv-extend-') as work:
             first = Path(work)/'source.mp4'
-            first.write_bytes(base64.b64decode(refs[source_index].split(',',1)[1],validate=True))
+            first.write_bytes(base64.b64decode(refs[0].split(',',1)[1],validate=True))
             clip = probe(first)
             if not 0 < clip.duration <= 120.1:
                 raise ValueError('续拍原片需在 120 秒之内。')
@@ -294,7 +308,7 @@ def install(api):
             length = f'{prompt.seconds} 秒' if prompt.seconds else '由用户指定时长或由 Muse 自行决定时长的'
             # Keep the model focused on generating a single shot. Local assembly
             # keeps the original frames and doesn't depend on a second remote edit.
-            brief = (str(prompt)+'\n'+''.join(notes)+
+            brief = (prompt.by_anchor_count[len(notes)]+'\n'+''.join(notes)+
                      '保持原视频人物或物体的身份、面部和形体特征，保留场景、画幅、光线和运动方向。'
                      f'直接生成并发送一段 {length}新镜头，从 @Video1 最后一帧接着拍。'
                      '仅交付新增段，不重复原片，无需剪辑、拼接或创建项目，原片由客户端保留。')

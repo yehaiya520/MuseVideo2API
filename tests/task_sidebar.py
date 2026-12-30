@@ -27,6 +27,8 @@ def run(root, capture=None):
     remote = []
     def route(r):
         path = urlsplit(r.request.url).path
+        if path=='/v1/media/sample.png':
+            return r.fulfill(content_type='image/svg+xml',body='<svg xmlns="http://www.w3.org/2000/svg" width="640" height="360"></svg>')
         if path.startswith('/studio/'):
             f = root/'public'/(path.split('/')[-1] or 'index.html')
             if f.is_file():
@@ -57,6 +59,9 @@ def run(root, capture=None):
         assert days.all_text_contents() == ['今天','Dec 25','Dec 24','Dec 23']
         assert p.locator('.mc-task time').all_text_contents()[:4] == ['14:15','14:10','13:34','8:50']
         assert p.locator('.mc-task-icon.research').count() >= 2
+        p.evaluate("window.firstTask=document.querySelector('.mc-task')")
+        p.locator('.mc-rail button').first.click()
+        assert p.evaluate("firstTask===document.querySelector('.mc-task')"), 'unchanged task list was rebuilt'
         p.locator('.mc-task').first.hover()
         if capture:
             p.locator('.mc-side').screenshot(path=str(capture/'task-open.png'))
@@ -82,7 +87,7 @@ def run(root, capture=None):
         assert days.all_text_contents() == ['今天','Dec 24']
         assert p.locator('.mc-task:visible').count() == 2
         p.locator('.mc-activity>button').first.click()
-        remote.append(dict(id='previous',prompt='上年任务',kind='video',created_at=now.replace(year=2025).timestamp(),
+        remote.append(dict(id='previous',prompt='上年任务',kind='image',result={'url':'/v1/media/sample.png'},created_at=now.replace(year=2025).timestamp(),
                            status='completed', account='B',mv_activity={
                                'title':'核实视频尺寸','steps':['已开始','读取尺寸','子智能体 01','核对时长'],
                                'details':[dict(index=1,label='读取尺寸',body='实测尺寸为 720×960。'),
@@ -93,6 +98,27 @@ def run(root, capture=None):
         assert days.last.inner_text() == 'Dec 28, 2025'
         assert days.nth(3).get_attribute('aria-expanded') == 'false'
         days.nth(3).click()
+        p.locator('.mc-task').last.click()
+        before=p.eval_on_selector('.mc-activity','e=>e.scrollTop')
+        assert '查看作品' not in p.inner_text('.mc-summary')
+        p.locator('.mc-summary .mc-tile').click()
+        p.wait_for_selector('.mc-theater img')
+        assert p.is_visible('.mc-side') and p.is_visible('#operations .mc')
+        assert p.eval_on_selector('.mc-activity','e=>e.scrollTop')==before
+        p.click('.mc-theater .mc-exit')
+        assert not p.is_visible('.mc-theater') and p.is_visible('.mc-detail')
+        p.keyboard.press('Escape')
+        assert p.is_visible('.mc-side')
+        days.nth(2).click()
+        p.locator('.mc-task').first.click()
+        p.locator('.mc-summary').get_by_text('定位到消息',exact=True).click()
+        assert p.is_visible('.mc-side') and not p.is_visible('.mc-detail')
+        assert days.nth(2).get_attribute('aria-expanded') == 'false'
+        target=p.locator(f"#turn-{turns[0]['time']}-0")
+        assert 'Checked reference' in target.inner_text()
+        assert target.evaluate('e=>{const r=e.getBoundingClientRect(),f=e.closest(".mc-feed").getBoundingClientRect();return r.top>=f.top&&r.bottom<=f.bottom}')
+        p.locator('.mc-shortcuts button').first.click()
+        assert p.is_visible('.mc-side')
         for width, height in [(1030,720),(390,750),(320,480),(760,360)]:
             p.set_viewport_size(dict(width=width,height=height))
             assert p.eval_on_selector('.mc-activity','e=>e.clientWidth>=e.scrollWidth && e.clientHeight>105')
@@ -104,13 +130,39 @@ def run(root, capture=None):
             step.click()
             if width>690:
                 assert '720×960' in p.inner_text('.mc-summary')
-                p.locator('.mc-steps button').nth(2).click()
+                p.locator('.mc-steps button').filter(has_text='核对时长').click()
                 assert '15 秒' in p.inner_text('.mc-summary') and '720×960' not in p.inner_text('.mc-summary')
             else:
                 assert 'SUBAGENT 01' in p.inner_text('.mc-steps')
                 assert step.get_attribute('aria-expanded')=='true'
-                assert '720×960' in step.inner_text()
+                assert '720×960' in p.inner_text('.mc-steps .mc-summary')
             p.keyboard.press('Escape')
+        p.set_viewport_size(dict(width=390,height=750))
+        p.locator('.mc-task').first.click()
+        p.locator('.mc-summary').get_by_text('定位到消息',exact=True).click()
+        assert 'Checked reference' in p.inner_text('.mc-preview-text')
+        p.keyboard.press('Escape')
+        assert p.is_visible('.mc-side')
+        p.click('.mc-side-close')
+        assert not p.is_visible('.mc-side')
+        assert p.evaluate("localStorage.getItem('mv.side')")=='closed'
+        p.set_viewport_size(dict(width=1440,height=826))
+        p.reload()
+        p.click('[data-t=chat]')
+        p.wait_for_selector('.mc-list .mc-row')
+        assert not p.is_visible('.mc-side')
+        remote.extend([
+            dict(id='warmup',prompt='测试工作区预热',kind='video',created_at=now.timestamp(),account='A',
+                 status='failed',error='90 秒内没有取得 Muse 送达结果。',mv_activity={'status':'正在预热'}),
+            dict(id='declined',prompt='测试原文回显',kind='video',created_at=now.timestamp()-5,account='A',
+                 status='failed',error='该请求违反了内容政策。',mv_activity={'reply':'该请求违反了内容政策。'})])
+        p.locator('.mc-shortcuts button').first.click()
+        p.locator('.mc-task').filter(has_text='测试工作区预热').click()
+        assert '工作台已创建任务' in p.inner_text('.mc-summary')
+        p.keyboard.press('Escape')
+        p.locator('.mc-task').filter(has_text='测试原文回显').click()
+        assert p.inner_text('.mc-summary').count('该请求违反了内容政策。')==1
+        assert '预热' not in p.inner_text('.mc-summary')
         assert not errors,errors
         b.close()
         print('OK sidebar',root)

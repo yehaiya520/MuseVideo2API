@@ -4,7 +4,9 @@ import io
 import json
 import os
 import re
+import secrets
 import shutil
+import sys
 import tempfile
 import threading
 import time
@@ -14,8 +16,9 @@ import zipfile
 from pathlib import Path
 
 from fastapi import Depends, HTTPException, Request
+from fastapi.responses import JSONResponse
 
-VERSION = "2.4.0"
+VERSION = "2.5.0"
 SLUG = "yehaiya520/MuseVideo2API"
 API = "https://api.github.com/repos/" + SLUG
 RELEASES = "https://github.com/" + SLUG + "/releases"
@@ -134,6 +137,29 @@ def install(root, state, files, desktop):
     return backup.name
 
 
+class _RestartGate:
+    """Count entire write requests including streamed responses, across tabs."""
+    def __init__(self, app, gate):
+        self.app = app
+        self.gate = gate
+
+    async def __call__(self, scope, receive, send):
+        if (scope["type"] != "http" or scope["method"] in ("HEAD", "GET", "OPTIONS")
+                or scope["path"] == "/studio-service/restart"):
+            return await self.app(scope, receive, send)
+        with self.gate["guard"]:
+            closing = self.gate["closing"]
+            if not closing:
+                self.gate["writers"] += 1
+        if closing:
+            return await JSONResponse({"detail": "后台正在重启，请稍后重试。"}, 503)(scope, receive, send)
+        try:
+            return await self.app(scope, receive, send)
+        finally:
+            with self.gate["guard"]:
+                self.gate["writers"] -= 1
+
+
 def attach_updates(app, upstream, auth, root, state, address, desktop=False):
     # Only this process is affected. Leave the external service on disk untouched.
     upstream._check_update_sync = lambda *a, **kw: {}
@@ -141,11 +167,63 @@ def attach_updates(app, upstream, auth, root, state, address, desktop=False):
                             getattr(r, "path", "").startswith(("/admin/update/", "/admin/repo/"))]
     app.openapi_schema = None
     lock = threading.Lock()
+    instance = secrets.token_hex(16)
+    gate = {"guard": threading.Lock(), "writers": 0, "closing": False}
+    app.add_middleware(_RestartGate, gate=gate)
 
     def active():
         return upstream.GEN_LOCK.locked() or any(
             t.get("status") in ("queued", "processing", "running", "in_progress")
-            for t in upstream.store.list_tasks(500))
+            for t in upstream.store.list_tasks(limit=sys.maxsize))
+
+    def working():
+        pool = getattr(upstream, "ACCOUNT_POOL", None)
+        return active() or bool(getattr(pool, "busy_accounts", None))
+
+    @app.get("/studio-service", include_in_schema=False)
+    def service(_=Depends(auth)):
+        return JSONResponse({"instance": instance,
+                             "managed": hasattr(app.state, "studio_server"),
+                             "busy": bool(gate["writers"] or working()),
+                             "restarting": gate["closing"]}, headers={"Cache-Control": "no-store"})
+
+    @app.post("/studio-service/restart", include_in_schema=False)
+    def restart_service(request: Request, expected: str, _=Depends(auth)):
+        if not request.client or request.client.host != "127.0.0.1" or request.headers.get("origin") != address:
+            raise HTTPException(403, "请从本机工作台重启服务。")
+        if expected != instance:
+            raise HTTPException(409, "后台服务已切换，请重新检查状态。")
+        server = getattr(app.state, "studio_server", None)
+        if server is None:
+            raise HTTPException(409, "请先通过 MuseVideo2API 启动器打开工作台。")
+        if not lock.acquire(False):
+            raise HTTPException(409, "已有更新或重启正在进行。")
+        try:
+            # Close admission before checking the engine. A second tab cannot
+            # slip a new generation between the idle check and shutdown.
+            with gate["guard"]:
+                if gate["writers"]:
+                    raise HTTPException(409, "正在处理请求，请结束后再重启。")
+                gate["closing"] = True
+            if working():
+                raise HTTPException(409, "还有任务或账号操作正在进行，请结束后再重启。")
+            # The supervisor only relaunches after a clean exit AND a changed
+            # marker. Preserve the existing updater's backup and version files.
+            (state / "mv-restart").write_text("restart-" + instance, encoding="ascii")
+        except Exception as exc:
+            with gate["guard"]:
+                gate["closing"] = False
+            lock.release()
+            if isinstance(exc, HTTPException):
+                raise
+            raise HTTPException(503, "无法准备重启，后台仍在运行。请检查本机服务目录。") from exc
+        # Windows can leave asyncio.Server.wait_closed() pending after a
+        # connection reset. Only bound the drain once writes and jobs are
+        # excluded. Uvicorn still invokes the normal engine shutdown hook.
+        if server.config.timeout_graceful_shutdown is None:
+            server.config.timeout_graceful_shutdown = 5
+        server.should_exit = True
+        return {"instance": instance, "restarting": True}
 
     @app.get("/studio-update", include_in_schema=False)
     def check(_=Depends(auth)):

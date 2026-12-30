@@ -1,22 +1,33 @@
 """Reconcile changing Muse bubbles before the upstream SSE pacer splits them."""
 from functools import wraps
-from types import MethodType
+from types import FunctionType, MethodType
 from collections import deque
 import json
 import secrets
+import base64
+import hashlib
+import tempfile
+import re
+from pathlib import Path
 import threading
+import queue
+from contextvars import ContextVar
 import time
 from fastapi import Depends, HTTPException
 from pydantic import BaseModel, Field
-from reply_widgets import collect, Monitor
+from reply_widgets import collect, Monitor, TURN_USERS
+from delivery import FILE_GROUPS, Receipt, message_key, read_receipts
 
 # Work only on the text of the assistant bubble. Do not mutate the live page,
 # scrape suggestions outside it, or trim literal code/numbered lists.
 CLEAN = r"""
 function bodyText(b) {
+  if (b.closest('aside,nav,form,dialog,[role=dialog],[hidden],[aria-hidden=true],[data-testid^=hatch-status-panel],[data-testid^=hatch-side-chats]'))return '';
+  if (b.closest('[data-testid="hatch-chat-attachment-presentation-file"]'))return '';
+  if (b.closest('[class~="group/msg"]')?.querySelector('div.hatch-chat-groupable-bubble[class*=chat-user-bubble]'))return '';
   if (b.matches('div[role=button][aria-label]')&&b.querySelector('img'))return '';
   let text = (b.innerText || '').trim();
-  const controls = b.querySelectorAll('button,[role="button"],[data-testid*="suggestion"],[data-testid*="quick-reply"]');
+  const controls = b.querySelectorAll('button,[role="button"],[role=radio],[data-testid*="suggestion"],[data-testid*="quick-reply"]');
   for (const c of Array.from(controls).reverse()) {
     if (!c.getClientRects().length || c.closest('pre,code')) continue;
     const label = (c.innerText || '').trim();
@@ -28,10 +39,14 @@ function bodyText(b) {
 }
 var nonEmpty = bs.map(bodyText).filter(Boolean);
 var txt = nonEmpty.length ? nonEmpty[nonEmpty.length-1] : '';
-const lastUser=[...document.querySelectorAll('div.hatch-chat-groupable-bubble[class*=chat-user-bubble]')].pop();
+const lastUser=[...document.querySelectorAll('div.hatch-chat-groupable-bubble[class*=chat-user-bubble], [class~="group/msg"]:has(img,video,audio,[data-testid*=attachment])')].filter(e=>
+ !e.closest('aside,nav,dialog,[role=dialog],form,[data-testid^=hatch-status-panel]')&&
+ !e.querySelector('[class*=hatch-agent-bubble-bg]')).pop();
 if(lastUser && (!bs.length || !(lastUser.compareDocumentPosition(bs.at(-1))&4) || !bodyText(bs.at(-1)))){
   const widgets=document.querySelectorAll('[data-testid="hatch-chat-attachment-presentation-file"],[data-testid="hatch-chat-attachment-presentation-audio"],div[class*=hatch-agent-bubble-bg] button[aria-disabled],div[class*=hatch-agent-bubble-bg][role=button] img');
-  if([...widgets].some(w=>(lastUser.compareDocumentPosition(w)&4)&&!lastUser.contains(w))){
+  if([...widgets].some(w=>(lastUser.compareDocumentPosition(w)&4)&&!lastUser.contains(w)&&
+     !w.closest('aside,nav,dialog,[role=dialog],form,[data-testid^=hatch-status-panel]')&&
+     !w.closest('[class~="group/msg"]')?.querySelector('[class*=chat-user-bubble]'))){
     txt='\u2063'; nonEmpty.push(txt);
   }
 }
@@ -51,16 +66,244 @@ class Widgets(str):
         return value
 
 
+# Match the complete user sequence for this worker, including the original
+# request before any follow-ups. Never collect avatar, sidebar or upload videos.
+CHAT_VIDEO = r"""((keys,all=false)=>{
+ const user='.hatch-chat-groupable-bubble[class*=chat-user-bubble],.hatch-chat-groupable-bubble[class*=hatch-user-bubble-bg],[data-message-author-role=user]';
+ const outside='aside,nav,form,dialog,[role=dialog],[hidden],[aria-hidden=true],[class*="group/status-avatar"],[data-testid^=hatch-status-panel],[data-testid^=hatch-side-chats]';
+ const users=__USERS__(keys);
+ if(!users)return null;
+ const cards=document.querySelectorAll('[data-testid^="hatch-chat-attachment-presentation-video"],[data-hatch-video-wrapper],[class*=hatch-agent-bubble-bg] video,[data-message-author-role=assistant] video');
+ const found=[];
+ for(const e of cards){
+   if(!(users[0].compareDocumentPosition(e)&4)||users.some(u=>u.contains(e))||e.closest(outside+','+user))continue;
+   const group=e.closest('[class~="group/msg"]');
+   // Both uploaded references and assistant results can be grouped. Require
+   // an explicit assistant wrapper before accepting a grouped video.
+   if(group&&(group.querySelector(user)||!e.closest('[data-message-author-role=assistant],[class*=hatch-agent-bubble-bg]')))continue;
+   const video=e.matches('video')?e:e.querySelector('video');
+   const cover=e.querySelector('img');
+   const src=video?.currentSrc||video?.src||video?.querySelector('source')?.src||'',poster=cover?.currentSrc||cover?.src||'';
+   if((src||poster)&&!found.some(c=>src&&c.src?c.src===src:poster&&c.poster===poster))found.push({src,poster})
+ }
+ return all?found:found.at(-1)||null
+})""".replace('__USERS__',TURN_USERS)
+
+
+def chat_card(turn):
+    try:
+        keys=[turn.key,*turn.posted]
+        card=turn.engine.page.js(CHAT_VIDEO+'('+json.dumps(keys)+')',timeout=2)
+        if isinstance(card,dict) and (card.get('src') or card.get('poster')):
+            return card
+    except Exception:
+        pass
+
+
+def chat_cards(turn):
+    try:
+        keys=[turn.key,*turn.posted]
+        cards=turn.engine.page.js(CHAT_VIDEO+'('+json.dumps(keys)+',true)',timeout=2)
+        if isinstance(cards,list):
+            return [c for c in cards if isinstance(c,dict) and (c.get('src') or c.get('poster'))]
+    except Exception:
+        pass
+    return []
+
+
+def take_video(engine, card, stopped, excluded=()):
+    """Materialize just the matched output while the owning Muse page is alive."""
+    from engine import _mp4_duration, _webm_duration
+    viewer=False
+    created=None
+    try:
+        src=card.get('src')
+        if not src and not stopped():
+            viewer=True
+            src=(engine._open_video_viewer(card['poster'],timeout=10) or {}).get('src')
+        if not src or stopped():
+            return
+        data,mime,url=engine.extract_bytes(src,expect='video',retries=1)
+        if not data or stopped() or (excluded and hashlib.sha256(data).hexdigest() in excluded):
+            return
+        ext=engine._pick_ext(mime,url,'video')
+        if ext not in ('.mp4','.mov','.webm'):
+            return
+        seconds=(_webm_duration if ext=='.webm' else _mp4_duration)(data)
+        if not seconds or not 0<seconds<86400:
+            return
+        name=secrets.token_hex(16)+ext
+        path=Path(engine.cfg.media_dir)/name
+        with path.open('xb') as handle:
+            created=path
+            if handle.write(data)!=len(data):
+                raise OSError('incomplete video write')
+        return dict(url='/v1/media/'+name,filename=name,bytes=len(data))
+    except Exception:
+        # Remove only the file opened by this call, including partial writes
+        # and failed buffer flushes. An exclusive-open collision owns nothing.
+        if created is not None:
+            try:created.unlink(missing_ok=True)
+            except OSError:pass
+    finally:
+        if viewer:
+            engine._close_viewer()
+
+
 class Activity(str):
     def __new__(cls, engine, step='', **fields):
         value=super().__new__(cls, '')
-        value.info={'step':step,'account':str(getattr(engine,'current_acc_id',None) or '')[-8:],**fields}
+        value.info={'step':step,'account':str(getattr(engine,'current_acc_id',None) or ''),**fields}
         return value
+
+
+class Upload(BaseModel):
+    name: str = Field(min_length=1, max_length=240)
+    data: str = Field(min_length=1, max_length=56_000_000, repr=False)
+
+
+class NativeTurn(BaseModel):
+    previous_account: str = Field(default='',max_length=256)
+    detached: bool = False
+    choice_reply: bool = False
+    timeout: int | None = Field(default=None,ge=1,le=600)
+    messages: list[dict] = Field(min_length=1, max_length=64)
+    files: list[Upload] = Field(default_factory=list, max_length=10, repr=False)
+
+
+class FileTurn(NativeTurn):
+    files: list[Upload] = Field(min_length=1, max_length=10, repr=False)
+
+
+class ContextPrompt(str):
+    # The compatibility endpoint calls strip(). Preserve the account binding up
+    # to the scheduler, which is the first place the next owner is known.
+    def strip(self, chars=None):
+        return self if chars is None else super().strip(chars)
+
+
+class NativePrompt(ContextPrompt):
+    """Carry originals through the engine's text-only prompt slot, per request."""
+    def __new__(cls, text, files):
+        value=super().__new__(cls,text)
+        value.files=files
+        return value
+
+    def strip(self, chars=None):
+        # The upstream compatibility endpoint normalizes req.prompt with strip().
+        return self if chars is None else super().strip(chars)
+
+    def __bool__(self):
+        return bool(self.files) or len(self)>0
+
+
+class AttachmentError(Exception):
+    pass
+
+
+def stage_files(files, directory):
+    # No paths, remote URLs, conversions or document extraction. Use one
+    # directory per file to preserve names and the order of duplicate names.
+    paths=[]
+    total=0
+    for index,item in enumerate(files):
+        name=item.name
+        if (re.search(r'[\\/:*?"<>|\x00-\x1f]|[. ]$',name) or
+                re.match(r'^(CON|PRN|AUX|NUL|COM[0-9¹²³]|LPT[0-9¹²³]) *(?:\.|$)',name,re.I)):
+            raise ValueError('文件名无效')
+        header,sep,body=item.data.partition(',')
+        if not sep or not re.fullmatch(r'data:[\w.+/-]*;base64',header,re.I):
+            raise ValueError('请重新选择本地文件')
+        data=base64.b64decode(body,validate=True)
+        total+=len(data)
+        if not 0<len(data)<=40*1048576 or total>100*1048576:
+            raise ValueError('附件过大或为空')
+        path=Path(directory)/str(index)/name
+        path.parent.mkdir()
+        path.write_bytes(data)
+        paths.append((str(path),hashlib.sha256(data).hexdigest()))
+    return paths,total
+
+
+def mount_files(engine, paths, stopped):
+    """Mount originals in the active composer, never submit a partial set."""
+    count=lambda:int(engine.page.js(engine._ATTACHED_COUNT_JS) or 0)
+    expected=count()
+    if expected+len(paths)>10:
+        raise AttachmentError('连同原素材最多 10 个附件。')
+    for path,digest in paths:
+        if stopped():
+            raise AttachmentError('已停止上传。')
+        engine._set_input_files([path])
+        expected+=1
+        deadline=time.monotonic()+25
+        while True:
+            if stopped():
+                raise AttachmentError('已停止上传。')
+            alert=engine._read_composer_alert()
+            if alert:
+                raise AttachmentError(str(alert)[:500])
+            if count()==expected:
+                break
+            if time.monotonic()>deadline:
+                raise AttachmentError('Muse 未确认附件已添加。')
+            time.sleep(.2)
+    return expected
+
+
+def send_files(engine, text, paths, stopped):
+    # Do not fall back to Enter while uploads are pending. It could submit
+    # the instruction without its references or interrupt the original job.
+    if engine.page.js(engine._ATTACHED_COUNT_JS):
+        raise AttachmentError('Muse 输入框仍有附件，请先核对原对话。')
+    clicked=False
+    try:
+        expected=mount_files(engine,paths,stopped)
+        if text:
+            engine.page.js("""(t=>{const a=document.querySelector('textarea');
+              a.focus();Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,'value').set.call(a,t);
+              a.dispatchEvent(new Event('input',{bubbles:true}));
+              a.dispatchEvent(new Event('change',{bubbles:true}))})("""+json.dumps(text)+')')
+        deadline=time.monotonic()+35
+        while not stopped() and time.monotonic()<deadline:
+            time.sleep(.25)
+            alert=engine._read_composer_alert()
+            if alert:
+                raise AttachmentError(str(alert)[:500])
+            state=json.loads(engine.page.js(engine._SEND_STATE_JS))
+            if state['btn']!=1:
+                continue
+            if state['v']!=text.replace('\r\n','\n') or engine.page.js(engine._ATTACHED_COUNT_JS)!=expected:
+                raise AttachmentError('输入内容或附件数量发生变化。')
+            if stopped():
+                break
+            clicked=True
+            if engine._click_send()=='clicked':
+                return
+            clicked=False
+        raise AttachmentError('Muse 未开放发送，附件和文字已保留。')
+    finally:
+        if not clicked:
+            # Only clear the draft we mounted ourselves.
+            engine.page.js("""(t=>{const a=document.querySelector('textarea');if(a&&a.value===t){
+              Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,'value').set.call(a,'');
+              a.dispatchEvent(new Event('input',{bubbles:true}))}})("""+json.dumps(text)+')')
+            engine._clear_attachments()
 
 
 class FollowUp(BaseModel):
     id: str = Field(min_length=1, max_length=80)
-    text: str = Field(min_length=1, max_length=6000)
+    text: str = Field(max_length=6000)
+    files: list[Upload] = Field(default_factory=list, max_length=10)
+    question: str | None = Field(default=None, max_length=80)
+
+
+def ordered_receipts(page, keys):
+    """Never let an already acknowledged duplicate stand in for an earlier message."""
+    results=read_receipts(page,keys)
+    if not results or len(results)!=len(keys) or results[-1].get('later') or not all(r.get('current') for r in results):
+        return []
+    return results
 
 
 class Channel:
@@ -68,11 +311,26 @@ class Channel:
     def __init__(self, stop):
         self.key=secrets.token_urlsafe(24)
         self.stop=stop
+        self.cancelled=False
         self.ids=set()
         self.queue=deque()
         self.lock=threading.Lock()
         self.closed=False
         self.announced=False
+        self.pending={}
+        self.next_check=0
+        self.question=None
+        self.answered=None
+        self.last_posted_key=None
+        self.posted_keys={}
+        self.uploads={}
+        self.total_bytes=0
+        self.hashes=set()
+
+    def cleanup(self):
+        for temp,paths in self.uploads.values():
+            temp.cleanup()
+        self.uploads.clear()
 
     def accept(self, message):
         with self.lock:
@@ -80,15 +338,73 @@ class Channel:
                 raise HTTPException(409,'这轮对话已经结束。')
             if message.id in self.ids:
                 return
-            if not message.text.strip() or len(self.ids)>=40:
+            if (not message.text.strip() and not message.files) or len(self.ids)>=40:
                 raise HTTPException(422,'本轮无法继续追加，请在下一轮发送。')
+            if message.files:
+                if message.question is not None:
+                    raise HTTPException(422,'选项请单独发送。')
+                temp=tempfile.TemporaryDirectory(prefix='mv-follow-',ignore_cleanup_errors=True)
+                try:
+                    paths,size=stage_files(message.files,temp.name)
+                    if self.total_bytes+size>100*1048576:
+                        raise HTTPException(413,'本轮追加附件合计不能超过 100 MiB。')
+                except (ValueError,OSError):
+                    temp.cleanup()
+                    raise HTTPException(422,'追加附件无效，请核对文件名、大小或格式。') from None
+                except Exception:
+                    temp.cleanup()
+                    raise
+                self.uploads[message.id]=(temp,paths)
+                self.total_bytes+=size
+                message=message.model_copy(update={'files':[]})
+            if message.question is not None:
+                if (not self.question or self.question['id']!=message.question or
+                    self.answered==message.question or message.text not in self.question['options']):
+                    raise HTTPException(409,'这道问题已回答或已更新。')
+                self.answered=message.question
             self.ids.add(message.id)
             self.queue.append(message)
+
+    def seal_if_empty(self):
+        # The HTTP follow-up handler uses the same lock. Once the consumer
+        # observes an empty queue, no later POST can be acknowledged and lost.
+        with self.lock:
+            if self.queue:return False
+            self.closed=True
+            return True
+
+    def refresh(self, turn, confirmed=None, final=False):
+        if not self.pending or (not final and time.monotonic()<self.next_check):
+            return []
+        self.next_check=time.monotonic()+.75
+        # Match all submitted inputs, including identical ones no longer pending.
+        keys=list(self.posted_keys.values())
+        if getattr(turn,'key',None):
+            keys.insert(0,turn.key)
+        results=ordered_receipts(turn.engine.page,keys)
+        updates=[]
+        for mid,result in zip(self.posted_keys,results[-len(self.posted_keys):]):
+            if mid not in self.pending:
+                continue
+            msg,prior=self.pending[mid]
+            receipt=result.get('receipt')
+            if not receipt and result.get('reply'):
+                # Only a response before the next user bubble confirms this input.
+                if confirmed is not None:
+                    confirmed[msg.id]=msg.text
+                self.pending.pop(msg.id)
+                updates.append(dict(id=msg.id,state='sent'))
+            elif receipt!=prior:
+                self.pending[msg.id]=(msg,receipt)
+                updates.append(dict(id=msg.id,state='posted',receipt=receipt))
+        return updates
 
     def deliver(self, turn, confirmed=None):
         if not self.queue or self.stop.is_set():
             return
         msg=self.queue.popleft()
+        if msg.question and (not self.question or self.question['id']!=msg.question):
+            return {'id':msg.id,'state':'rejected'}
         ack={'id':msg.id,'state':'unknown'}
         try:
             if turn.monitor.open:
@@ -96,22 +412,47 @@ class Channel:
                 turn.monitor.open=False
                 time.sleep(.12)
             page=turn.engine.page
-            ready=page.js("""!!document.querySelector('textarea:not(:disabled)') &&
-               !document.querySelector('textarea').value && !document.querySelector('[role=dialog]')""")
-            if ready is not True or self.stop.is_set():
+            # Muse clears text and removes the old upload chips in separate
+            # renders. Wait for both before touching a new draft, even text-only.
+            deadline=time.monotonic()+10
+            while not self.stop.is_set():
+                ready=page.js("""(()=>{const a=document.querySelector('textarea');
+                    if(!a||a.disabled||a.value||document.querySelector('[role=dialog]'))return 'busy';
+                    return ("""+turn.engine._ATTACHED_COUNT_JS+""")===0||'busy'})()""")
+                if ready is True:
+                    break
+                if ready!='busy' or time.monotonic()>=deadline:
+                    return dict(id=msg.id,state='rejected',detail='Muse 输入框暂未就绪，已保留补充内容。')
+                self.stop.wait(.18)
+            if self.stop.is_set():
                 ack['state']='rejected'
                 return ack
             previous=turn.engine._user_count()
-            turn.engine._send(msg.text)
+            group_count='('+FILE_GROUPS+').length'
+            groups=page.js(group_count) if not msg.text.strip() else None
+            if msg.id in self.uploads:
+                paths=self.uploads[msg.id][1]
+                self.hashes.update(digest for _,digest in paths)
+                send_files(turn.engine,msg.text,paths,self.stop.is_set)
+            else:
+                turn.engine._send(msg.text)
             for _ in range(15):
                 if self.stop.is_set():
                     break
                 actual=page.js("""(()=>{const list=document.querySelectorAll('div.hatch-chat-groupable-bubble[class*=chat-user-bubble]');
                   const last=list[list.length-1];return [list.length,last?.innerText.trim()||'']})()""")
+                key=None
                 if isinstance(actual,list) and actual[0]>previous and ''.join(msg.text.split()) in ''.join(actual[1].split()):
-                    ack['state']='sent'
-                    if confirmed is not None:
-                        confirmed[msg.id]=msg.text
+                    key=message_key(msg.text)
+                    if msg.id in self.uploads:
+                        key={'caption':key} if key else message_key(actual[1])
+                elif isinstance(groups,int) and page.js(group_count)>groups:
+                    key={'attachment':groups}
+                if key is not None:
+                    ack['state']='posted'
+                    self.last_posted_key=self.posted_keys[msg.id]=key
+                    self.pending[msg.id]=(msg,None)
+                    self.next_check=0
                     # A brief follow-up may have no words in common with the
                     # original job title. Retain both for this turn only.
                     if isinstance(getattr(turn.monitor,'supplements',None),list):
@@ -120,6 +461,8 @@ class Channel:
                     turn.monitor.next=0
                     break
                 time.sleep(.12)
+        except AttachmentError as exc:
+            return dict(id=msg.id,state='rejected',detail=str(exc))
         except Exception:
             # Never re-send on an ambiguous delivery or move it to another account.
             pass
@@ -135,10 +478,34 @@ class MediaTurn:
         self.channels,self.active=channels,active
         self.channel=Channel(stop or threading.Event())
         self.snapshot={'channel':self.channel.key, 'acks':[], 'account':timing.route[-1]['account']}
+        self.message_keys=[]
+        self.sampled_before_viewer=False
         if getattr(timing,'carried',None):
             self.snapshot['carried']=list(timing.carried)
+        if getattr(timing,'unsent',None):
+            self.snapshot['unsent']=list(timing.unsent)
         channels[self.channel.key]=self.channel
         active[timing.task_id]=self
+
+    def update_acks(self, ack=None, final=False):
+        updates=self.channel.refresh(self,getattr(self.timing,'confirmed',None),final)
+        if ack or updates:
+            states={item['id']:item for item in self.snapshot['acks']}
+            if ack:
+                states[ack['id']]=ack
+            states.update((item['id'],item) for item in updates)
+            self.snapshot={**self.snapshot,'acks':list(states.values())}
+
+    def show_question(self, question):
+        with self.channel.lock:
+            prev=self.channel.question
+            if not question and not prev:
+                return
+            if prev and question and all(prev[k]==question[k] for k in ('text','options')):
+                return
+            current=dict(question,id=secrets.token_hex(12)) if question else None
+            self.channel.question=current
+            self.snapshot={**self.snapshot,'question':current}
 
     def show_reply(self, text):
         if text and text!=self.snapshot.get('reply'):
@@ -146,8 +513,7 @@ class MediaTurn:
 
     def tick(self, allow_delivery=True):
         ack=self.channel.deliver(self,getattr(self.timing,'confirmed',None)) if allow_delivery else None
-        if ack:
-            self.snapshot={**self.snapshot,'acks':[*self.snapshot['acks'],ack]}
+        self.update_acks(ack)
         if not self.channel.stop.is_set():
             change=self.monitor.sample()
             if change:
@@ -159,12 +525,34 @@ class MediaTurn:
             self.channel.closed=True
             self.channels.pop(self.channel.key,None)
         try:
-            final=self.monitor.sample(final=True) or {}
+            # /live is polled. An entire intermediate owner can come and go
+            # between two reads. Carry proof of non-delivery until the next
+            # channel actually accepts that ID. Dequeued IDs may have been sent.
+            waiting=[mid for mid in self.snapshot.get('unsent',()) if mid not in self.channel.ids]
+            self.timing.unsent=waiting+[m.id for m in self.channel.queue if not m.question]
+            self.update_acks(final=True)
+            final={}
+            if not self.sampled_before_viewer or self.monitor.open:
+                final=self.monitor.finish_sample(self.channel.stop) or {}
+            if self.message_keys and not self.channel.stop.is_set():
+                assets=self.monitor.media.from_reply(self.engine,self.message_keys)
+                if assets:final['assets']=assets
             pending=[{'id':msg.id,'state':'rejected'} for msg in self.channel.queue]
             data={**self.snapshot,**final,'closed':True,'acks':self.snapshot['acks']+pending}
             data.pop('channel',None)
+            data.pop('question',None)
             self.timing.store.update_task(self.timing.task_id,mv_activity=data)
         finally:
+            # A confirmed file must travel with its instruction on quota handoff.
+            if hasattr(self.timing,'uploads'):
+                # Final acknowledgments may arrive in a different order from
+                # actual sends. Preserve the association of caption and file.
+                self.timing.confirmed={k:self.timing.confirmed[k] for k in self.channel.posted_keys
+                                       if k in self.timing.confirmed}
+                for mid in self.timing.confirmed:
+                    if mid in self.channel.uploads:
+                        self.timing.uploads[mid]=self.channel.uploads.pop(mid)
+            self.channel.cleanup()
             self.active.pop(self.timing.task_id,None)
             self.monitor.finish(self.channel.stop.is_set())
 
@@ -189,6 +577,736 @@ def suffix(old, new):
     return ''
 
 
+# Only current, terminal assistant responses. Never route by the user prompt.
+_QUOTA = re.compile(
+    r"^(?:(?:对不起|抱歉|很抱歉|很遗憾|不好意思|Sorry)[，,。!！\s]*)?"
+    r"(?:(?:你|您|当前|此|该|本|这个|账号|账户|Muse)的?\s*){0,3}"
+    r"(?P<reached>已(?:经)?(?:达(?:到)?|用完)了?)?"
+    r"(?:本周|每周|近\s*7\s*天|今日|今天|每日|本月|每月|24\s*小时)?的?"
+    r"(?:视频|图片|图像|绘图|媒体|文件|附件|上传|消息|对话|聊天|文本|生成|发送){0,3}"
+    r"(?:数量|次数)?(?:额度|配额|限额|积分|上限)(?(reached)|(?:已(?:经)?)?(?:用完|耗尽|用尽|不足|达(?:到)?上限|已满))"
+    r"|^(?:sorry[,! ]+)?(?:you(?:'ve| have)? (?:reached|hit|used up|exceeded) (?:your |the )?"
+    r"(?:(?:weekly|daily|monthly|video|image|message|file|upload|generation|chat|usage) )*(?:quota|limit|credits?)"
+    r"|(?:your )?(?:(?:weekly|daily|monthly|video|image|message|file|upload|generation|chat) )*"
+    r"(?:quota|limit|credits?) (?:has been |is |are )?(?:exhausted|reached|exceeded|used up))",re.I)
+
+
+def official_limit(text):
+    # The browser can render a status, a separate upgrade card and a final
+    # explanation in one assistant turn. Require a standalone system line.
+    if re.search(r'举例|示例|引用以下|原文如下|使用说明|假设|比如|解释以下|解释一下|</?code>|\x60\x60\x60',text,re.I):
+        return False
+    return bool(re.search(
+        r'(?m)^(?:Muse[：:]\s*)?(?:你|您)已达到每周视频生成数量上限。立即升级即可创建更多视频。(?:\s*$|\s+升级(?:\s|$))',
+        text.strip()))
+
+
+def quota_notice(text):
+    text=text.strip().strip('*').strip()
+    if len(text)>1200 and '立即升级即可创建更多视频' not in text:
+        return False
+    if official_limit(text):
+        return True
+    if re.fullmatch(r'(?:Muse[：:]\s*)?(?:video|image|chat|upload)_(?:daily|weekly)_budget_exhausted[。.]?', text, re.I):
+        return True
+    if len(text)>1200 or re.search(
+            r'[?？「“”」"‘’\x60]|尚未|仅为示例|举例|假设|如果|并未|未达|还没|已经恢复|已恢复|'
+            r'已生成|生成好了|已完成|已交付|仍在生成|正在生成|正在处理|继续生成|不影响|'
+            r'\b(?:example|hypothetical|already generated|still generating|restored)\b',text,re.I):
+        return False
+    match=_QUOTA.match(text)
+    return bool(match and re.match(r'^(?:$|[，。！、,.:：!\s*]|了|请|无法|不能)',text[match.end():]))
+
+
+_chat_relay=ContextVar('mv_chat_relay',default=None)
+
+
+class ChatRelay:
+    """One worker owns the lease and the staged files for one logical turn."""
+    def __init__(self, prompt):
+        self.original=prompt
+        self.inbox=None
+        self.confirmed={}
+        self.uploads={}
+        self.resource=None
+        self.unsent=[]
+        self.sent=self.delivered=False
+
+    def capture(self, channel):
+        # Acknowledgements can arrive out of order. Use send order.
+        ordered={k:self.confirmed[k] for k in channel.posted_keys if k in self.confirmed}
+        self.confirmed={**{k:v for k,v in self.confirmed.items() if k not in ordered},**ordered}
+        self.unsent=[m.id for m in channel.queue if not m.question]
+        for key in ordered:
+            if key in channel.uploads:
+                self.uploads[key]=channel.uploads.pop(key)
+
+    def prompt(self, account=None):
+        if not self.confirmed:
+            if account and getattr(self.original,'owner',None)==account:
+                text=self.original.current
+                # On the live question, only the chosen option belongs in the
+                # composer. Retain the originals for a different owner.
+                if getattr(self.original,'choice_reply',False):return text
+                return NativePrompt(text,self.original.files) if isinstance(self.original,NativePrompt) else text
+            return self.original
+        paths=[pair for mid in self.confirmed if mid in self.uploads for pair in self.uploads[mid][1]]
+        text=str(self.original)+'\n该会话中用户随后发送的消息（按原顺序）：\n'+'\n'.join(self.confirmed.values())
+        if not paths and not isinstance(self.original,NativePrompt):
+            return text
+        prompt=NativePrompt(text,getattr(self.original,'files',[]))
+        prompt.extra_paths=paths
+        return prompt
+
+    def cleanup(self):
+        for temp,_ in self.uploads.values():
+            temp.cleanup()
+
+
+def bind_chat_routes(api):
+    """Keep upstream codecs and FastAPI dependencies, with lease-owned accounting.
+
+    These endpoints select a preferred account before returning a streaming
+    response. The SSE iterator can finish on another thread after several
+    handoffs. Only the worker knows which account was actually used.
+    """
+    class Selection:
+        def pick_account(self, **kwargs):
+            return api.store.pick_account(**kwargs, record_use=False)
+
+        def mark(self, *args, **kwargs):
+            # The worker records auth failures and successes under the lease.
+            pass
+
+    # Bind just these handlers to a separate globals mapping. Never replace
+    # store.mark on the shared store (also used by generation and admin checks).
+    selection=Selection()
+    for name in ('chat_completions','responses_api','anthropic_messages'):
+        original=getattr(api,name,None)
+        if not original:
+            continue
+        scope=dict(original.__globals__,store=selection)
+        bound=FunctionType(original.__code__,scope,name,original.__defaults__,original.__closure__)
+        bound.__kwdefaults__=original.__kwdefaults__
+        wraps(original)(bound)
+        for route in api.app.routes:
+            if getattr(route,'endpoint',None) is original:
+                route.endpoint=route.dependant.call=bound
+        setattr(api,name,bound)
+
+
+# Observe Muse replies and reactions to the exact sends on the owned page.
+# No text classification. Consecutive identical messages remain separate entries.
+REPLY_SNAPSHOT = (r"""((keys,moodsOnly=false)=>{
+ const users=__USERS__(keys);
+ if(!users?.length)return null;
+ const outside='aside,nav,dialog,[role=dialog],form,[hidden],[aria-hidden=true],[data-testid^=hatch-status-panel],[data-testid^=hatch-side-chats]';
+ // Muse renders the assistant's mood next to the user's bubble. Never
+ // consume emoji from the message text, the picker, or a neighbouring turn.
+ const moods=users.map(u=>{
+   const group=u.closest('[class~="group/msg"]');
+   if(!group||!u.getClientRects().length)return '';
+   for(const badge of group.querySelectorAll('[role="img"][aria-label]')){
+     if(u.contains(badge)||badge.closest('[class~="group/msg"]')!==group||
+        badge.closest(outside+',button,[role=button],[inert]')||!badge.getClientRects().length)continue;
+     const label=badge.getAttribute('aria-label').trim(),emoji=badge.innerText?.trim();
+     if(emoji&&emoji.length<=48&&label.endsWith(emoji)&&
+        (/^(助手心情|助手心情符號|assistant(?:'s)? mood|Muse(?:'s)? mood)\s*[:：]/i.test(label)||
+         badge.getAttribute('class')?.includes('hatch-agent-bubble-bg')&&badge.classList.contains('rounded-full'))&&
+        /[\p{Extended_Pictographic}\p{Regional_Indicator}\u20e3]/u.test(emoji))return emoji
+   }
+   return ''
+ });
+ const reactions=moods.some(Boolean)?moods:[];
+ if(moodsOnly)return {moods:reactions};
+ const user='[data-message-author-role=user],[class*=chat-user-bubble],[class*=hatch-user-bubble-bg]';
+ const agent='.hatch-chat-groupable-bubble[class*=hatch-agent-bubble-bg],[data-message-author-role=assistant]';
+ const owned=n=>(users[0].compareDocumentPosition(n)&4)&&!n.closest(outside+','+user)&&
+   !users.some(u=>u.contains(n))&&!n.closest('[class~="group/msg"]')?.querySelector(user)&&n.getClientRects().length;
+ __BODY__
+ const bubbles=[...document.querySelectorAll(agent)].filter(n=>owned(n)&&!n.parentElement.closest(agent));
+ // Offsets use UTF-16 on both ends. Align text nodes once, in DOM order,
+ // so repeated words, emoji and nested emphasis keep their real positions.
+ function marks(root,text){
+   const offsets=[];
+   for(let i=0;i<text.length;i++)if(!/\s/.test(text[i]))offsets.push(i);
+   const flat=text.replace(/\s/g,''),bounds=new Map();
+   const walker=document.createTreeWalker(root,NodeFilter.SHOW_TEXT);
+   let pos=0,leaf;
+   while((leaf=walker.nextNode())){
+     const parent=leaf.parentElement;
+     if(parent.closest('button,[role=button],[role=radio],[hidden],[aria-hidden=true],style,script')||
+        !parent.getClientRects().length||getComputedStyle(parent).visibility==='hidden')continue;
+     const token=leaf.data.replace(/\s/g,'');
+     if(!token)continue;
+     const at=flat.indexOf(token,pos);
+     if(at<0)continue;
+     pos=at+token.length;
+     for(let n=parent;n&&n!==root;n=n.parentElement){
+       if(!bounds.has(n))bounds.set(n,[offsets[at],offsets[pos-1]+1]);
+       else bounds.get(n)[1]=offsets[pos-1]+1
+     }
+   }
+   const result=[],counters=new Map();
+   for(const [n,[start,end]] of bounds){
+     const tag=n.tagName.toLowerCase(),css=getComputedStyle(n);
+     const emit=(type,arg)=>result.push(arg==null?[start,end,type]:[start,end,type,arg]);
+     if(tag==='li'){
+       const list=n.parentElement;
+       let marker='•';
+       if(list.tagName==='OL'){
+         const number=n.hasAttribute('value')?n.value:counters.get(list)??(list.hasAttribute('start')?list.start:list.reversed?list.children.length:1);
+         counters.set(list,number+(list.reversed?-1:1));marker=number+'.'
+       }
+       emit('item',marker)
+     }
+     if(/^h[1-6]$/.test(tag))emit('heading',Number(tag[1]));
+     if(tag==='blockquote')emit('quote');
+     if(tag==='pre')emit('pre');
+     if(tag==='code'&&!n.closest('pre'))emit('code');
+     if(tag==='a'&&n.hasAttribute('href')){
+       try{
+         const u=new URL(n.href);
+         if(['https:','http:'].includes(u.protocol)&&!u.username&&!u.password&&u.href.length<=4096)emit('link',u.href)
+       }catch{}
+     }
+     if(Number(css.fontWeight)>=500&&Number(css.fontWeight)!==Number(getComputedStyle(n.parentElement).fontWeight))
+       emit('weight',Number(css.fontWeight));
+     if(css.fontStyle==='italic'&&getComputedStyle(n.parentElement).fontStyle!=='italic')emit('em');
+     if(css.textDecorationLine.includes('line-through'))emit('del');
+     if(css.textDecorationLine.includes('underline')&&tag!=='a')emit('underline');
+   }
+   return result
+ }
+ const texts=[],styles=[],choices=[],corners=[],linkCards=[],nodes=[],seen={image:[],video:[]};
+ function entry(el,kind,index){
+   nodes.push({el,kind,index})
+ }
+ users.slice(1).forEach((el,i)=>entry(el,'follow',i));
+ for(const el of bubbles){
+   const text=bodyText(el);
+   if(text){
+     entry(el,'text',texts.length);
+     texts.push(text);styles.push(marks(el,text));
+     let card=null;
+     if(el.matches('a[href]')){
+       try{
+         const u=new URL(el.href);
+         if(['https:','http:'].includes(u.protocol)&&!u.username&&!u.password&&u.href.length<=4096)
+           card={kind:'site',href:u.href}
+       }catch{}
+     }else{
+       // A platform action (e.g. plan upgrade) is not a quick reply.
+       const actions=[...el.querySelectorAll('button[data-pel-click="text_with_button_click"]')].filter(owned);
+       const labels=actions.map(x=>x.innerText.trim()).filter(Boolean);
+       if(labels.length)card={kind:'action',labels,path:/^\/thread\/[a-zA-Z0-9_-]+$/.test(location.pathname)?location.pathname:'/'}
+     }
+     linkCards.push(card);
+     const css=getComputedStyle(el);
+     const compact=v=>/^(?:min\()?6px\b/.test(v);
+     corners.push([compact(css.borderTopLeftRadius),compact(css.borderBottomLeftRadius)])
+   }
+   if((users.at(-1).compareDocumentPosition(el)&4)&&
+      [...el.querySelectorAll('button,[role=button],[role=radio],[data-testid*="quick-reply"],[data-testid*="suggestion"]')]
+      .some(n=>owned(n)&&!n.closest('pre,code,a,[data-pel-click="text_with_button_click"],[disabled],[aria-disabled=true],[inert],[aria-checked=true],[aria-pressed=true]')&&n.innerText.trim()))
+     choices.push(text?texts.length-1:-1);
+   if(el.matches('[role=button]')&&el.querySelector('img')&&/(空间|Space)$/i.test(el.innerText.trim()))
+     entry(el,'space',null)
+ }
+ const media='[data-testid^=hatch-chat-attachment-presentation-video],[data-hatch-video-wrapper],[class*=hatch-agent-bubble-bg] video,[data-message-author-role=assistant] video';
+ const image='[data-testid^=hatch-chat-attachment-presentation-image] img,img[data-testid^=hatch-chat-attachment-presentation-image]';
+ const cards='[data-testid^=hatch-chat-attachment-presentation-file],[data-testid^=hatch-chat-attachment-presentation-audio]';
+ for(const el of document.querySelectorAll([media,image,cards].join(','))){
+   if(!owned(el))continue;
+   if(el.matches(cards)){entry(el,el.dataset.testid.includes('-audio')?'audio':'file',null);continue}
+   const kind=el.matches(image)?'image':'video';
+   if(kind==='video'&&el.parentElement.closest(media))continue;
+   const player=kind==='image'||el.matches('video')?el:el.querySelector('video');
+   const poster=el.querySelector('img');
+   const src=player?.currentSrc||player?.src||player?.querySelector('source')?.src||'',cover=poster?.currentSrc||poster?.src||'';
+   if(!src&&!cover)continue;
+   const group=seen[kind];
+   let i=group.findIndex(a=>src&&a.src?a.src===src:cover&&a.cover===cover);
+   if(i<0){i=group.length;group.push({src,cover})}
+   entry(el,kind,i)
+ }
+ nodes.sort((a,b)=>a.el===b.el?0:(a.el.compareDocumentPosition(b.el)&4)?-1:1);
+ const order=nodes.map(n=>[n.kind,n.index]);
+ const layout={styles,order,choices,corners};
+ if(linkCards.some(Boolean))layout.cards=linkCards;
+ const signature=selector=>[...document.querySelectorAll(selector)].filter(owned).map(n=>n.currentSrc||n.src||
+    [n.dataset.testid,n.innerText,n.disabled,n.ariaDisabled,n.querySelector('[data-testid^="hatch-chat-file-card-"]')?.dataset.testid]);
+ const controls=bubbles.flatMap(b=>[...b.querySelectorAll('button,[role=button],[role=radio],[data-testid*="quick-reply"],[data-testid*="suggestion"]')]
+    .filter(n=>owned(n)&&!n.closest('pre,code,a,[data-pel-click="text_with_button_click"],[disabled],[aria-disabled=true]')&&n.innerText?.trim()).map(n=>n.innerText.trim()));
+ return {texts,layout,videoKeys:seen.video.map(v=>({src:v.src,poster:v.cover})),moods:reactions,images:signature('[data-testid^="hatch-chat-attachment-presentation-image"] img,img[data-testid^="hatch-chat-attachment-presentation-image"]'),
+         widgets:signature('[data-testid^="hatch-chat-attachment-presentation-file"],[data-testid^="hatch-chat-attachment-presentation-audio"],[class*=hatch-agent-bubble-bg][role=button]:has(img)').concat(controls)};
+})""".replace('__USERS__',TURN_USERS).replace('__BODY__',CLEAN.split('var nonEmpty')[0]))
+
+
+def reply_snapshot(page,keys,*,moods_only=False):
+    args=json.dumps(keys)+(',true' if moods_only else '')
+    result=page.js(REPLY_SNAPSHOT+'('+args+')',timeout=2 if moods_only else 4)
+    field='moods' if moods_only else 'texts'
+    return result if isinstance(result,dict) and isinstance(result.get(field),list) else None
+
+
+def message_moods(snapshot,posted_ids):
+    # Transport IDs, not text, distinguish repeated and rejected follow-ups.
+    ids=['',*posted_ids]
+    return [dict(id=mid,text=emoji) for mid,emoji in zip(ids,snapshot.get('moods',[]))
+            if isinstance(emoji,str) and emoji]
+
+
+class InboxRequest(BaseModel):
+    token: str = Field(min_length=24,max_length=64)
+    revision: int = Field(ge=0)
+    close: bool = False
+
+
+class TurnVideos:
+    """Track only this turn's verified cards, across live, final and passive reads."""
+    def __init__(self, delivered=()):
+        self.delivered=list(delivered or ())
+        self.retry_at={}
+
+    def index(self,card):
+        src,poster=card.get('src'),card.get('poster')
+        for i,old in enumerate(self.delivered):
+            if src and old.get('src'):
+                if src==old['src']:return i
+            elif poster and poster==old.get('poster'):return i
+        return -1
+
+    def layout(self,snapshot,posted_ids=()):
+        # The browser groups files in download order. Map visible positions
+        # to those groups without returning private stream URLs to the client.
+        layout=(snapshot or {}).get('layout')
+        if not layout:return layout
+        slots=[self.index(card) for card in snapshot.get('videoKeys',())]
+        ids=list(posted_ids)
+        order=[]
+        for kind,i in layout['order']:
+            if kind=='follow':
+                if not isinstance(i,int) or not 0<=i<len(ids):continue
+                i=ids[i]
+            elif kind=='video' and isinstance(i,int) and 0<=i<len(slots):
+                i=slots[i]
+            order.append([kind,i])
+        return dict(layout,order=order)
+
+    def collect(self, turn, cards, stopped):
+        for card in cards:
+            if stopped():return
+            src,poster=card.get('src'),card.get('poster')
+            if self.index(card)>=0:
+                continue
+            key=(src,poster)
+            if time.monotonic()<self.retry_at.get(key,0):continue
+            if not src and turn.monitor.open:
+                # The status dialog blocks clicks on poster-only cards. Close
+                # just our task inspection, never touch the composer's Stop.
+                turn.monitor.finish(False)
+                turn.monitor.revisit=time.monotonic()+3
+            video=take_video(turn.engine,card,stopped,turn.channel.hashes)
+            if not video:
+                # A half-mounted card must not hold up a different ready clip.
+                self.retry_at[key]=time.monotonic()+8
+                continue
+            self.retry_at.pop(key,None)
+            self.delivered.append(card)
+            yield video
+
+
+class Inbox:
+    """A finished turn can still receive messages. Keep its page on its owner
+    thread, without holding a generation slot or an account lease."""
+    def __init__(self,turn,snapshot,delivered):
+        self.account=turn.engine.current_acc_id
+        self.token=secrets.token_urlsafe(24)
+        # Keep no encoded uploads, scheduler or request objects.
+        from types import SimpleNamespace
+        self.turn=SimpleNamespace(key=turn.key,posted=list(turn.posted),engine=turn.engine,
+            channel=SimpleNamespace(hashes=set(turn.channel.hashes)),monitor=turn.monitor)
+        self.keys=[turn.key,*turn.posted]
+        self.snapshot=snapshot
+        self.posted_ids=list(getattr(turn.channel,'posted_keys',{}))
+        self.pending={mid:index for index,mid in enumerate(self.posted_ids,1)
+                      if mid in turn.channel.pending and index<len(self.keys)}
+        self.receipts={}
+        self.videos=delivered if isinstance(delivered,TurnVideos) else TurnVideos(delivered)
+        self.layout=self.videos.layout(snapshot,self.posted_ids)
+        self.update={}
+        self.revision=0
+        self.changed_at={}
+        self.next_task=0
+        self.active=time.monotonic()
+        self.closed=threading.Event()
+        self.lock=threading.Lock()
+
+    def read(self,request):
+        if request.close:self.closed.set()
+        with self.lock:
+            self.active=time.monotonic()
+            return dict(account=self.account,revision=self.revision,closed=self.closed.is_set(),
+                        changes={k:v for k,v in self.update.items() if self.changed_at[k]>request.revision})
+
+    def sample(self):
+        turn=self.turn
+        snapshot=reply_snapshot(turn.engine.page,self.keys)
+        if snapshot is None:return
+        previous=self.snapshot or {}
+        change={}
+        if self.pending:
+            # Check receipts against the complete sequence, including duplicate
+            # follow-ups, before marking a delayed reply as delivered.
+            results=ordered_receipts(turn.engine.page,self.keys)
+            if results:
+                for mid,index in list(self.pending.items()):
+                    reply=results[index]
+                    receipt=reply.get('receipt')
+                    if reply.get('reply') and not receipt:
+                        self.receipts[mid]=dict(id=mid,state='sent')
+                        self.pending.pop(mid)
+                    elif receipt and receipt.get('state') in ('failed','unconfirmed'):
+                        self.receipts[mid]=dict(id=mid,state='unknown',receipt=receipt)
+                if self.receipts and list(self.receipts.values())!=self.update.get('acks'):
+                    change['acks']=list(self.receipts.values())
+        if snapshot.get('moods',[])!=previous.get('moods',[]):
+            change['moods']=message_moods(snapshot,self.posted_ids)
+        if snapshot['texts'] and snapshot['texts']!=previous.get('texts'):
+            change['bubbles']=snapshot['texts']
+        if snapshot.get('images') and snapshot['images']!=previous.get('images'):
+            images=turn.monitor.media.from_reply(turn.engine,self.keys)
+            if images:change['assets']=images
+            else:snapshot['images']=previous.get('images')
+        if snapshot.get('widgets') and snapshot['widgets']!=previous.get('widgets'):
+            items=collect(turn.engine,self.closed,'',self.keys)
+            if items:change['widgets']=items
+            else:snapshot['widgets']=previous.get('widgets')
+        for video in self.videos.collect(turn,chat_cards(turn),self.closed.is_set):
+            change.setdefault('videos',list(self.update.get('videos',[]))).append(video)
+        layout=self.videos.layout(snapshot,self.posted_ids)
+        if layout is not None and (layout!=self.layout or 'bubbles' in change):
+            change['layout']=layout
+            self.layout=layout
+        now=time.monotonic()
+        task=turn.monitor.last
+        due=now>=self.next_task and task.get('task_state') in ('进行中','In progress')
+        if (change or due) and task.get('title'):
+            self.next_task=now+6
+            # A separate reply may finish the task after the chat stream ends.
+            # Resume only the matched panel, never an arbitrary recent task.
+            try:
+                fields=('title','description','steps','details','history','task_state')
+                updates=turn.monitor.finish_sample(self.closed) or {}
+                if any(k in updates for k in fields):
+                    change['task']={k:task[k] for k in fields if k in task}
+            finally:
+                turn.monitor.finish(False)
+        self.snapshot=snapshot
+        if change:
+            with self.lock:
+                self.update={**self.update,**change}
+                self.revision+=1
+                self.changed_at.update(dict.fromkeys(change,self.revision))
+
+    def listen(self,api):
+        interval=1.5
+        while not self.closed.wait(interval):
+            # This is a client liveness lease, not a generation deadline.
+            # A connected workbench renews it even with no new messages.
+            if time.monotonic()-self.active>240:break
+            acc=api.store.get_account(self.account)
+            if not acc or not acc.get('enabled',True) or api.engine.current_acc_id!=self.account:break
+            try:
+                self.sample()
+                interval=1.5
+            except Exception:
+                # A temporary page read failure must not end a live subscription.
+                interval=min(15,interval*2)
+
+
+def native_events(turn,prompt,stop):
+    """Send once. Only the page's activity and user cancellation end the active
+    phase. A quiet interval transfers the page to the passive reader."""
+    turn._poll_chat()
+    turn._send(prompt)
+    steady=None
+    previous=None
+    reminder=time.monotonic()+60
+    check_media=time.monotonic()+1
+    while not stop.wait(.12):
+        turn._poll_chat()
+        now=time.monotonic()
+        current=(turn.observed,turn.snapshot)
+        if current==turn.base:
+            turn.snapshot=''
+        if current!=previous or turn.native_busy:
+            steady=None
+        changed=current!=previous
+        previous=current
+        if now>=reminder:
+            turn.latest={**(turn.latest or {}),'waiting':True}
+            reminder=now+60
+        if turn.latest or changed or turn.delivery_stopped:
+            yield None
+        if turn.delivery_stopped:return
+        # A reaction belongs to the user's message. It can arrive before
+        # the reply and must never count as a completed text or media reply.
+        waiting=not turn.native_busy and not (turn.out or turn.snapshot=='\u2063')
+        if now>=check_media:
+            check_media=now+(1 if waiting else 1.5)
+            try:
+                snapshot=reply_snapshot(turn.engine.page,[turn.key,*turn.posted],moods_only=not waiting)
+            except Exception:
+                snapshot=None
+            if snapshot is not None:
+                moods=message_moods(snapshot,turn.channel.posted_keys)
+                if moods!=turn.moods:
+                    turn.moods=moods
+                    yield Activity(turn.engine,moods=moods)
+            # Muse posts clips during tools and text streaming, sometimes
+            # without a mounted Stop button. Continue to probe in both cases.
+            cards=chat_cards(turn)
+            if waiting:
+                reply=any((snapshot or {}).get(k) for k in ('texts','images','widgets'))
+                if (reply or cards) and turn.channel.seal_if_empty():return
+            elif cards:
+                for video in turn.videos.collect(turn,cards,stop.is_set):
+                    yield Activity(turn.engine,'视频已取回',video=video)
+        if turn.native_busy or waiting:continue
+        if steady is None:steady=now
+        if now-steady>=1.2 and turn.channel.seal_if_empty():return
+
+
+def chat_scheduler(api, inboxes=None):
+    from delivery import quota_memory, record_lease_use
+    memory=quota_memory(api)
+
+    def attempts(prompt,timeout,account_id,images,stop,passive):
+        relay=ChatRelay(prompt)
+        # The compatibility endpoint rotates a candidate before acquiring the
+        # real lease. Preserve conversation affinity, never force a busy owner.
+        account_id=getattr(prompt,'preferred_account',None) or account_id
+        token=_chat_relay.set(relay)
+        tried=set()
+        switches=0
+        auth_retry=False
+        last=None
+        deadline=time.monotonic()+timeout
+        try:
+            limit=len(api.store.accounts)
+            while len(tried)<limit and not stop.is_set():
+                left=deadline-time.monotonic()
+                if left<=0:
+                    if not getattr(prompt,'listen',False):break
+                    yield Activity(api.engine,'等待空闲账号',waiting=True,account='')
+                    left=60
+                    deadline=time.monotonic()+left
+                resources=['chat']
+                if isinstance(prompt,NativePrompt) or relay.uploads or images:
+                    resources.append('upload')
+                if relay.resource=='image':
+                    resources.append('image')
+                excluded=tried.copy()
+                for resource in resources:
+                    excluded.update(memory.blocked(resource))
+                if relay.resource=='video':
+                    excluded.update(a['id'] for a in api.store.accounts if api.store.is_video_cooling(a))
+                if not any(a.get('enabled',True) and a.get('cookies') and a['id'] not in excluded
+                           for a in api.store.accounts):
+                    break
+                first=not tried
+                try:
+                    acc=api.ACCOUNT_POOL.acquire(preferred_id=account_id if first else None,
+                        rotate=not first,force_rotate=not first,record_use=False,
+                        extra_exclude=excluded,timeout=min(left,1))
+                except api.MuseGenerationError as exc:
+                    if '等待空闲账号超时' in str(exc):
+                        continue
+                    raise
+                aid=acc['id']
+                # No browser or proxy is bound yet. Return a stale lease before
+                # reporting an assignment or touching the previous owner's page.
+                if (memory.cooling(aid,*resources) or
+                        relay.resource=='video' and api.store.is_video_cooling(acc)):
+                    api.ACCOUNT_POOL.release(aid)
+                    continue
+                try:
+                    if aid in excluded:
+                        break
+                    tried.add(aid)
+                    relay.sent=relay.delivered=False
+                    relay.inbox=None
+                    if stop.is_set():
+                        return
+                    yield Activity(api.engine,'正在接续任务' if switches else '正在准备工作区',
+                        account=aid,assignment=dict(account=aid,attempt=len(tried),at=time.time(),quota=switches),
+                        unsent=relay.unsent)
+                    relay.unsent=[]
+                    if stop.is_set():
+                        return
+                    acc=record_lease_use(api,acc)
+                    api._bind_account_proxy(acc)
+                    acc=api._renew_and_persist(aid,wake_vm=True,force=not first) or acc
+                    if stop.is_set():
+                        return
+                    api.engine.start()
+                    left=deadline-time.monotonic()
+                    if left<=0:
+                        if not getattr(prompt,'listen',False):break
+                        yield Activity(api.engine,'正在准备工作区',waiting=True,account=aid)
+                        left=60
+                        deadline=time.monotonic()+left
+                    for piece in api.engine.chat_stream(acc['cookies'],relay.prompt(aid),acc.get('cookies_exp'),
+                            left,account_id=aid,stop_event=stop,reference_images=images):
+                        if stop.is_set():
+                            return
+                        if isinstance(piece,Activity) and piece.info.get('video'):
+                            # A validated video on this exact page is fresher
+                            # evidence than the account's estimated reset date.
+                            relay.delivered=True
+                            try:
+                                api.store.record_video_success(aid)
+                            except OSError:
+                                # A bookkeeping failure must not hide the file.
+                                api.log.warning('未能写入本轮视频额度记录')
+                        elif isinstance(piece,Widgets):
+                            relay.delivered=True
+                        yield piece
+                    if stop.is_set():
+                        return
+                    api.store.mark(aid,True,'')
+                    api._sync_cookies(aid)
+                    if relay.inbox and inboxes is not None and not stop.is_set():
+                        listener=relay.inbox
+                        with inbox_lock:
+                            for other in inboxes.values():
+                                if other.account==aid:other.closed.set()
+                            inboxes[listener.token]=listener
+                        passive.append(listener)
+                        yield Activity(api.engine,closed=True,inbox=listener.token)
+                    return
+                except api.MuseQuotaExhaustedError as exc:
+                    if stop.is_set() or relay.delivered:
+                        return
+                    last=exc
+                    reason=str(exc)
+                    if re.search(r'视频|video',reason,re.I) and not re.search('上传|upload',reason,re.I):
+                        relay.resource='video'
+                        api._record_generation_failure(acc,exc,kind='video')
+                    else:
+                        if re.search(r'上传|文件|附件|upload|file',reason,re.I):
+                            kind='upload'
+                        elif re.search(r'图片|图像|绘图|image',reason,re.I):
+                            kind=relay.resource='image'
+                        else:
+                            kind='chat'
+                        memory.record(kind,aid)
+                    switches+=1
+                    yield Activity(api.engine,'额度不足，正在交接任务',account=aid,handoff=True)
+                except api.MuseAuthError as exc:
+                    api.store.mark(aid,False,str(exc))
+                    if relay.sent or auth_retry:
+                        raise api.MuseGenerationError(str(exc)) from exc
+                    last=exc
+                    auth_retry=True
+                finally:
+                    try:
+                        if not passive:api.engine.close_current_page()
+                    finally:
+                        try: api._clear_account_proxy()
+                        finally: api.ACCOUNT_POOL.release(aid)
+            if not stop.is_set():
+                if last:
+                    raise api.MuseGenerationError(str(last)) from last
+                raise api.MuseGenerationError('没有可用的对话账号，可能正在等待额度恢复或账号空闲。')
+        finally:
+            _chat_relay.reset(token)
+            relay.cleanup()
+
+    inbox_lock=threading.Lock()
+    def safe_chat_stream(cookies,prompt,expires,timeout,account_id,reference_images=None):
+        # The Starlette iterator can move across threads. Keep browser operations
+        # on one thread and release its lease when the reader disconnects.
+        events=queue.Queue(maxsize=100)
+        stop=threading.Event()
+        disconnected=threading.Event()
+        def emit(item):
+            # User cancellation still needs a terminal event for a connected
+            # reader. Only a disconnected reader can abandon the queue.
+            while not disconnected.is_set():
+                try:
+                    events.put(item,timeout=.2)
+                    return
+                except queue.Full:
+                    pass
+        def worker():
+            nonlocal prompt,reference_images
+            passive=[]
+            try:
+                deadline=time.monotonic()+timeout
+                while not stop.is_set():
+                    left=deadline-time.monotonic()
+                    if left<=0:
+                        if not getattr(prompt,'listen',False):
+                            raise api.MuseGenerationError('等待对话并发槽位超时')
+                        emit(Activity(api.engine,'等待空闲工作区',waiting=True,account=''))
+                        left=60
+                        deadline=time.monotonic()+left
+                    if api.GEN_LOCK.acquire(timeout=min(1,left)):
+                        break
+                else:
+                    return
+                try:
+                    for part in attempts(prompt,deadline-time.monotonic(),account_id,reference_images,stop,passive):
+                        emit(part)
+                finally:
+                    api.GEN_LOCK.release()
+            except Exception as exc:
+                emit(exc)
+            finally:
+                # The passive reader must not pin base64 uploads for its lifetime.
+                prompt=reference_images=None
+                emit(None)
+                if passive:
+                    listener=passive[0]
+                    try:
+                        listener.listen(api)
+                    finally:
+                        listener.closed.set()
+                        with inbox_lock:inboxes.pop(listener.token,None)
+                        api.engine.close_current_page()
+        threading.Thread(target=worker,daemon=True).start()
+        try:
+            while True:
+                part=events.get()
+                if part is None:
+                    return
+                if isinstance(part,Exception):
+                    raise part
+                yield part
+        finally:
+            disconnected.set()
+            stop.set()
+    return safe_chat_stream
+
+
+def video_wait_ended(text, followed):
+    """Only extend a text poll while a previously observed render is pending."""
+    # A failed attempt followed by an explicit in-progress retry is not final.
+    # A suggestion to retry later is not an active retry.
+    last_retry=list(re.finditer(r'(?:正在|已开始|已经开始)(?:重新生成|重试生成|重试制作|重试拍摄)',text))
+    tail=text[last_retry[-1].end():] if last_retry else text
+    if re.search(r'integrity_check_failed|model_overloaded|失败|拒绝|取消|无法|额度|未能|不支持|(?:没(?:有)?|未)生成成功|'
+                 r'没有可播放(?:的)?成片|failed|cancelled|quota',tail,re.I):
+        return True
+    # An unrelated follow-up (e.g. a poem) can contain punctuation too.
+    if followed:
+        return bool(re.search(r'请(?:你)?(?:确认|选择)|需要你(?:确认|选择)|是否(?:继续|重试|生成|取消)',tail))
+    return bool(re.search(r'是否|[?？]',tail))
+
+
 class Turn:
     def __init__(self, engine):
         self.engine = engine
@@ -202,15 +1320,69 @@ class Turn:
         self.serial = 0
         self.channel = None
         self.hold_until = 0
+        self.receipt = Receipt()
+        self.next_receipt = 0
+        self.key = ''
+        self.delivery_stopped = False
+        self.relay = _chat_relay.get()
+        self.confirmed = self.relay.confirmed if self.relay else None
+        self.posted = []
+        self.expect_video = False
+        self.native_mode=False
+        self.videos=TurnVideos()
+        self.moods=[]
+        self.next_video = 0
+        self.heartbeat = 0
+        self.card = None
+
 
     def __getattr__(self, key):
         return getattr(self.engine, key)
 
+    def _send(self, prompt):
+        if self.relay:
+            self.relay.sent=True
+        if not isinstance(prompt,NativePrompt):
+            return self.engine._send(prompt)
+        if not self.channel:
+            raise AttachmentError('附件会话尚未建立。')
+        temp=tempfile.TemporaryDirectory(prefix='mv-original-',ignore_cleanup_errors=True)
+        try:
+            paths,_=stage_files(prompt.files,temp.name)
+        except (ValueError,OSError):
+            temp.cleanup()
+            raise AttachmentError('附件无效，请核对文件名、大小或格式。') from None
+        paths.extend(getattr(prompt,"extra_paths",()))
+        self.channel.uploads[None]=(temp,paths)
+        self.channel.hashes.update(digest for _,digest in paths)
+        text=str(prompt)
+        self.key={'caption':message_key(text)} if text else {'attachment':self.page.js(FILE_GROUPS+'.length')}
+        send_files(self.engine,text,paths,self.channel.stop.is_set)
+
     def _poll_chat(self):
-        ack=self.channel.deliver(self) if self.channel else None
+        now=time.monotonic()
+        changed=False
+        if self.base is not None and self.key and now>=self.next_receipt and not self.out:
+            self.next_receipt=now+.65
+            # A later, unrelated user message must not hide a negative receipt.
+            results=read_receipts(self.engine.page,[self.key,*self.posted])
+            if results and all(item.get('current') for item in results):
+                first=results[0]
+                if first.get('reply') or first.get('receipt') or not first.get('later'):
+                    changed=self.receipt.update(None if first.get('reply') else first.get('receipt'),now)
+        self.delivery_stopped=self.receipt.terminal(now)
+        ack=self.channel.deliver(self) if self.channel and not self.receipt.value else None
+        updates=self.channel.refresh(self,self.confirmed) if self.channel else []
         if ack and ack['state']!='rejected':
-            self.hold_until=time.monotonic()+4
+            self.hold_until=time.monotonic()+(15 if ack['id'] in self.channel.uploads else 4)
+            if ack['state']=='posted':
+                self.posted.append(self.channel.last_posted_key)
+        if updates and not self.channel.pending:
+            self.hold_until=min(self.hold_until,time.monotonic()+1)
         self.observed, text, stop = self.engine._poll_chat()
+        self.native_busy=stop or self.hold_until>time.monotonic()
+        if self.receipt.value and self.base is not None:
+            self.observed,text=self.base
         if self.hold_until>time.monotonic():
             stop=True
         if self.base is None:
@@ -219,14 +1391,38 @@ class Turn:
             # Keep the original sender, deadline and retry policy. Wake its
             # generator on a status change even when the text is unchanged.
             announce=self.channel and not self.channel.announced
-            if announce or ack or stop or self.serial or text and (self.observed,text)!=self.base:
+            if announce or ack or updates or changed or self.delivery_stopped or stop or self.serial or text and (self.observed,text)!=self.base:
                 self.latest=self.monitor.sample() or {}
+                action=self.latest.get('status','')
+                if re.search(r'生成.{0,16}视频|视频生成中|拍摄视频|generating (?:a )?video|'
+                             r'^(?:正在)?制作.{0,20}视频(?:中|素材|完成)?[.… ]*$',action,re.I):
+                    self.expect_video=True
+                if re.search(r'正在生成.{0,24}视频|视频.{0,8}(?:正在生成|生成中|生成好了)|已开始生成.{0,30}视频',text) and (self.observed,text)!=self.base:
+                    self.expect_video=True
+                if not self.native_mode and self.expect_video and not self.delivery_stopped and not self.card:
+                    if now>=self.next_video:
+                        self.next_video=now+(3 if stop else 1)
+                        self.card=chat_card(self)
+                    # Keep the same channel alive during a text-only follow-up.
+                    # Never start another generation as a recovery action.
+                    if (not self.card and now<self.video_deadline and not quota_notice(self.out)
+                            and not video_wait_ended(text,bool(self.posted))):
+                        stop=True
                 if announce:
                     self.latest['channel']=self.channel.key
                     self.channel.announced=True
-                if ack:
-                    self.latest['ack']=ack
-                if self.latest:
+                if changed or self.delivery_stopped:
+                    self.latest['receipt']=self.receipt.value
+                if self.delivery_stopped:
+                    self.latest['closed']=True
+                if ack or updates:
+                    self.latest['acks']=([ack] if ack else [])+updates
+                # The native text poll exits after 1500 unchanged snapshots
+                # even with Stop visible. During an observed video job, wake
+                # that iterator without emitting text or extending its deadline.
+                wake=self.expect_video and stop and now<self.video_deadline and now>=self.heartbeat
+                if self.latest or wake:
+                    self.heartbeat=now+12
                     self.serial+=1
                     self.snapshot=text if (self.observed,text)!=self.base else ''
                     return self.observed, '\u2063'+str(self.serial), True
@@ -264,14 +1460,72 @@ def install(api):
         return
     original = type(engine)._chat_stream_turn
     channels={}
+    inboxes={}
     media={}
+
+    @api.app.post('/studio-chat/inbox',include_in_schema=False)
+    def read_inbox(body:InboxRequest,_=Depends(api.auth)):
+        listener=inboxes.get(body.token)
+        if not listener:return {'closed':True}
+        return listener.read(body)
+
     api._mv_media_turn=lambda eng,timing,prompt,stop:MediaTurn(eng,timing,prompt,stop,channels,media)
+
+    @api.app.get('/studio-chat/capabilities',include_in_schema=False)
+    def capabilities(_=Depends(api.auth)):
+        return {'original_files':True,'quota_handoff':True,'native_turn':True}
+
+    @api.app.post('/studio-chat/files',include_in_schema=False)
+    async def file_chat(body:FileTurn, _=Depends(api.auth)):
+        return await native_turn(body)
+
+    @api.app.post('/studio-chat/turn',include_in_schema=False)
+    async def native_turn(body:NativeTurn, _=Depends(api.auth)):
+        if any(m.get('role') not in ('user','assistant') or not isinstance(m.get('content'),str)
+               for m in body.messages) or body.messages[-1]['role']!='user':
+            raise HTTPException(422,'附件对话需要文字消息或空白说明。')
+        req=api.ChatRequest(messages=body.messages,stream=True,timeout=body.timeout)
+        current=caption=req.messages[-1].content
+        if not caption.strip():current=caption=''
+        if not caption and not body.files:
+            raise HTTPException(422,'请提供消息或附件。')
+        if caption and len(req.messages)>1:
+            # Restore context on handoff or when answering an older question.
+            # Separate historical context so old requests are never the final user turn.
+            prior=api.build_chat_prompt(req.messages[:-1])
+            if prior:
+                caption='历史对话（仅作上下文）\n'+prior+'\n\n当前要求（优先）：'+caption
+        # Reuse auth, scheduling, delivery, cancellation and SSE framing. Never
+        # expose the tagged prompt or local paths on the public OpenAI API.
+        prompt=NativePrompt(caption,body.files) if body.files else ContextPrompt(caption)
+        prompt.listen=True
+        prompt.preferred_account=body.previous_account
+        if body.previous_account and not body.detached:
+            prompt.owner=body.previous_account
+            prompt.current=current
+            prompt.choice_reply=bool(body.choice_reply and current and len(req.messages)>1)
+        return await api.chat_completions(req.model_copy(update={'messages':[], 'prompt':prompt}))
+
+    @api.app.get('/studio-task-media/{name}',include_in_schema=False)
+    def task_media(name:str):
+        from fastapi.responses import FileResponse
+        from reply_widgets import TASK_NAME
+        if not TASK_NAME.fullmatch(name):
+            raise HTTPException(404)
+        path=Path(api.CFG.media_dir)/'task-previews'/name
+        if (path.parent.is_symlink() or getattr(path.parent,'is_junction',lambda:False)()
+                or path.is_symlink() or not path.is_file()):
+            raise HTTPException(404)
+        return FileResponse(path,headers={'X-Content-Type-Options':'nosniff','Cache-Control':'private, max-age=3600'})
 
     @api.app.get('/studio-media/{task_id}/live',include_in_schema=False)
     def media_live(task_id:str, _=Depends(api.auth)):
         turn=media.get(task_id)
         return turn.snapshot if turn else {}
 
+    # A legacy /continue silently ignores extra JSON fields. File sends use
+    # a distinct route so a not-yet-restarted server fails closed.
+    @api.app.post('/studio-chat/{key}/append-files',include_in_schema=False)
     @api.app.post('/studio-chat/{key}/continue',include_in_schema=False)
     def follow_up(key:str, message:FollowUp, _=Depends(api.auth)):
         channel=channels.get(key)
@@ -284,6 +1538,7 @@ def install(api):
     def cancel(key:str, _=Depends(api.auth)):
         channel=channels.get(key)
         if channel:
+            channel.cancelled=True
             channel.stop.set()
         return {'requested':bool(channel)}
     engine._POLL_CHAT_JS = clean_probe(engine._POLL_CHAT_JS)
@@ -291,41 +1546,157 @@ def install(api):
 
     @wraps(original)
     def stream(self, prompt, timeout, stop_event):
-        # One state per request. Keep upstream send, stop and deadlines intact.
+        # One state per request. Compatibility APIs retain their own deadlines.
         turn = Turn(self)
+        turn.key=message_key(prompt)
+        turn.video_deadline=time.monotonic()+max(0,timeout-8)
         turn.monitor=Monitor(self,prompt)
         if stop_event is not None and self.page:
             turn.channel=Channel(stop_event)
             channels[turn.channel.key]=turn.channel
         started=False
+        held=False
         try:
-            for _ in original(turn, prompt, timeout, stop_event):
+            if isinstance(prompt,NativePrompt):
+                # Mark the stream started before the first click. A lost receipt
+                # must never cause the upstream worker to repeat an upload.
+                yield Activity(self,'正在上传原件')
+            native=bool(turn.relay and getattr(turn.relay.original,'listen',False) and turn.channel)
+            turn.native_mode=native
+            events=native_events(turn,prompt,stop_event) if native else original(turn,prompt,timeout,stop_event)
+            for event in events:
+                if native and isinstance(event,Activity):
+                    yield event
+                    continue
                 if not started:
                     started=True
-                    yield Activity(self,'已提交至 Muse')
+                    yield Activity(self,'正在等待 Muse 回复',carried=list(turn.confirmed or {}))
                 if turn.latest:
                     yield Activity(self, **turn.latest)
                     turn.latest=None
+                if turn.delivery_stopped:
+                    if native:
+                        # An unconfirmed receipt may still be followed by a reply.
+                        # Retain the original page without sending anything again.
+                        turn.relay.inbox=Inbox(turn,None,turn.videos)
+                    return
                 if turn.snapshot == '\u2063':
                     continue
                 piece = turn.update(turn.observed, turn.snapshot)
                 if piece is not None:
-                    yield piece
+                    if not native and turn.relay and (quota_notice(turn.current) or (turn.prefix and quota_notice(turn.out))):
+                        held=True
+                    elif held:
+                        held=False
+                        yield Revision(turn.current,turn.out)
+                    else:
+                        yield piece
             if started and not (stop_event and stop_event.is_set()):
-                latest=turn.monitor.sample(final=True)
+                if native:yield Activity(self,collecting=True)
+                if turn.channel:
+                    updates=turn.channel.refresh(turn,turn.confirmed,final=True)
+                    if updates:
+                        yield Activity(self,acks=updates)
+                # Several replies can mount in a single browser poll. Reconcile
+                # only the bubbles belonging to this exact sequence of sends.
+                if turn.posted and self.page and not native:
+                    parts=read_receipts(self.page,[turn.key,*turn.posted])
+                    if parts and all(p.get('current') for p in parts) and not parts[-1].get('later'):
+                        full='\n\n'.join(p['reply'] for p in parts if p.get('reply') and not p.get('receipt'))
+                        norm=lambda s:''.join(s.split())
+                        if full and norm(turn.current) in norm(full) and len(norm(full))>len(norm(turn.out)):
+                            if turn.relay and quota_notice(full):
+                                held=True
+                            else:
+                                yield Revision(suffix(turn.out,full),full)
+                            turn.out=full
+                latest=turn.monitor.finish_sample(stop_event)
                 if latest:
                     yield Activity(self, **latest)
+        except api.MuseGenerationError as exc:
+            # A delayed stop indicator can outlive the actual delivery. Check
+            # only this turn's result, without creating a second submission.
+            if not started or not turn.expect_video or str(exc)!='等待助手回复超时':
+                raise
+            turn.card=chat_card(turn) or turn.card
+            if not turn.card:
+                raise
+        except AttachmentError as exc:
+            if turn.relay and quota_notice(str(exc)) and not turn.out:
+                if native:yield Activity(self,official_notice=str(exc))
+                raise api.MuseQuotaExhaustedError(str(exc)) from exc
+            raise
         finally:
             if turn.channel:
                 with turn.channel.lock:
                     turn.channel.closed=True
                     channels.pop(turn.channel.key,None)
-            turn.monitor.finish(bool(stop_event and stop_event.is_set()))
+                if turn.relay:
+                    turn.relay.capture(turn.channel)
+                turn.channel.cleanup()
+            # Losing an SSE connection is not a request to cancel Muse's work.
+            turn.monitor.finish(bool(turn.channel and turn.channel.cancelled))
         if not started or (stop_event and stop_event.is_set()):
             return
-        yield Activity(self,'正在核对消息与附件',closed=True)
-        items = collect(self, stop_event, prompt)
-        if items:
+        limited=bool(turn.relay and (held or quota_notice(turn.out)))
+        if not limited or native:
+            images=turn.monitor.media.from_reply(self,[turn.key,*turn.posted])
+            yield Activity(self,'正在核对消息与附件',closed=not native,**({'assets':images} if images else {}))
+        items = collect(self, stop_event, prompt, [turn.key,*turn.posted])
+        stopped=lambda:stop_event is not None and stop_event.is_set()
+        cards=chat_cards(turn) if native and not stopped() else []
+        card=(None if native else chat_card(turn) or turn.card) if self.page and not stopped() else None
+        snapshot=None
+        if native and not stopped():
+            try:
+                snapshot=reply_snapshot(self.page,[turn.key,*turn.posted])
+            except Exception:
+                pass
+            if snapshot:
+                # An attachment can mount between collection and this scan.
+                # Only acknowledge signatures whose payload is already present.
+                if not images:snapshot['images']=[]
+                if not any(w.get('kind')!='format' for w in items):snapshot['widgets']=[]
+            if snapshot and snapshot['texts']:
+                full='\n\n'.join(snapshot['texts'])
+                if full!=turn.out:
+                    yield Revision('',full)
+                    turn.out=full
+                # Apply quota policy only to a complete, current reply. A
+                # trailing correction or quoted example must survive intact.
+                limited=quota_notice(full)
+        if limited and not stopped():
+            system_limit=official_limit(turn.out)
+            artifacts=any(w.get('kind') not in ('format','notice','choices') for w in items)
+            choices=any(w.get('kind')=='choices' for w in items)
+            if not cards and not card and not (native and (images or turn.videos.delivered)) and not artifacts and (system_limit or not choices):
+                if native:
+                    yield Activity(self,official_notice=turn.out,notice_bubbles=(snapshot or {}).get('texts',[]),
+                                   notice_layout=turn.videos.layout(snapshot,turn.channel.posted_keys))
+                reason=turn.out if native else '你已达到每周视频生成数量上限。立即升级即可创建更多视频。' if system_limit else turn.current
+                raise api.MuseQuotaExhaustedError(reason)
+            if held:yield Revision(turn.current,turn.out)
+            if not native:yield Activity(self,'正在核对消息与附件',closed=True)
+        if native and not stopped():
+            if snapshot is not None:
+                turn.moods=message_moods(snapshot,turn.channel.posted_keys)
+            yield Activity(self,closed=True,bubbles=(snapshot or {}).get('texts',[]),moods=turn.moods,
+                           layout=turn.videos.layout(snapshot,turn.channel.posted_keys))
+            for video in turn.videos.collect(turn,cards,stopped):
+                yield Activity(self,'视频已取回',closed=True,video=video,layout=turn.videos.layout(snapshot,turn.channel.posted_keys))
+        elif card:
+            yield Activity(self,'正在取回视频',closed=True)
+            video=take_video(self,card,stopped,turn.channel.hashes if turn.channel else ())
+            if video:
+                yield Activity(self,'视频已取回',closed=True,video=video)
+            elif not stopped():
+                yield Activity(self,'视频未取回',closed=True,missing_video=True)
+        elif not native and turn.expect_video and not any(w['kind']=='choices' for w in items) and not stopped():
+            yield Activity(self,'未收到视频文件',closed=True,missing_video=True)
+        if native and not stopped():
+            turn.relay.inbox=Inbox(turn,snapshot,turn.videos)
+            if items:yield Widgets(items)
+        elif items:
             final=turn.out
             for w in items:
                 if w['kind']!='choices':
@@ -360,4 +1731,6 @@ def install(api):
 
     engine._chat_stream_turn = MethodType(stream, engine)
     api._pace_text, api._chat_chunk = paced, packet
+    api.safe_chat_stream=chat_scheduler(api,inboxes)
+    bind_chat_routes(api)
     engine._mv_replies = True

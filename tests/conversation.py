@@ -2,7 +2,8 @@
 from pathlib import Path
 from urllib.parse import urlsplit
 from playwright.sync_api import sync_playwright
-import json, sys
+import json, sys, tempfile
+from continuation_test import synth
 import base64, io, wave
 
 
@@ -20,34 +21,82 @@ def widgets():
 
 
 def run(root, capture=None):
+    with tempfile.TemporaryDirectory() as tmp:
+        clip=synth(Path(tmp)/'late.mp4',sound=False).read_bytes()
     posts, errors, polls, extras = [], [], [], []
     state={'job':'completed', 'stream':'ok', 'missing':False}
+    receipt=dict(closed=True,account='A',receipt=dict(state='unconfirmed',text='未确认送达'))
     def route(r):
         path = urlsplit(r.request.url).path
         if path.startswith('/studio/'):
             f = root/'public'/(path.split('/')[-1] or 'index.html')
             if f.is_file():
                 return r.fulfill(path=str(f))
-        if path=='/studio-document/pdf':
-            if r.request.post_data_buffer==b'bad':
-                return r.fulfill(status=422,json={'detail':'无法提取正文'})
-            assert r.request.post_data_buffer==b'document'
-            return r.fulfill(json={'text':'文档里的船是白色的'})
+        if path=='/studio-chat/capabilities':
+            return r.fulfill(json={'original_files':True}) if not state.get('old_server') else r.fulfill(status=404)
+        if path=='/studio-chat/turn' and state.get('originals'):
+            posts.append((path,r.request.post_data_json))
+            rows='fruit,count\r\n"apple, red",4\r\n"<img onerror=alert(1)>",7'
+            items=[dict(kind='document',name='统计.csv',data=base64.b64encode(rows.encode()).decode()),
+                   dict(kind='markdown',name='摘要.md',text='|项目|结果|\n|---|---|\n|苹果|4|')]
+            return r.fulfill(json={'choices':[{'message':{'mv_widgets':items}}]})
         if path.startswith('/studio-media/') and state['job']=='rotated':
             return r.fulfill(json=dict(channel='next-media',account='B',status='继续绘制',
                 steps=['继续绘制'],carried=[x['id'] for x in extras[:2]],
                 acks=[dict(id=x['id'],state='sent') for x in extras[2:]]))
         if path.startswith('/studio-media/') and state['job'] in ('pending','final','stale'):
-            return r.fulfill(json=dict(channel='test-media',account='A',status='绘制白帆船',
-                steps=['已开始','绘制白帆船'],details=[dict(index=1,label='绘制白帆船',body='正在描绘白帆。')],
+            return r.fulfill(json=dict(channel='test-media',account='A',status='绘制白帆船',reply=state.get('reply','已收到帆船的要求'),question=state.get('question'),
+                steps=['已开始','绘制白帆船']+(['已完成'] if state.get('sub_done') else []),details=[dict(index=1,label='绘制白帆船',body='正在描绘白帆。')],
                 acks=[dict(id=x['id'],state='sent') for x in extras]))
-        if path in ('/studio-chat/test-media/continue','/studio-chat/next-media/continue'):
+        if path in ('/studio-chat/test-media/continue','/studio-chat/test-media/append-files','/studio-chat/next-media/continue'):
+            if state.get('legacy') and path.endswith('/append-files'):
+                return r.fulfill(status=404,json=dict(detail='Not Found'))
             state['last_channel']=path
             extras.append(r.request.post_data_json)
             return r.fulfill(json=dict(queued=True))
+        if path=='/v1/media/late.mp4':
+            return r.fulfill(content_type='video/mp4',body=clip)
+        if path=='/studio-chat/inbox':
+            q=r.request.post_data_json
+            if q['token']=='b'*32:
+                if state['stream']=='pending':
+                    return r.fulfill(json=dict(account='AcctA',revision=0,changes={}))
+                if state['stream']=='orphan' or q['revision']:return r.fulfill(json={'closed':True})
+                return r.fulfill(json=dict(account='AcctA',revision=1,changes=dict(videos=[dict(url='/v1/media/late.mp4')])))
+            assert q['token']=='a'*32
+            if q['revision']:return r.fulfill(json={'closed':True})
+            return r.fulfill(json=dict(account='AcctA',revision=1,changes=dict(
+                moods=[dict(id='',text='🎉')],bubbles=['开始','主动补发','主动补发'],videos=[dict(url='/v1/media/late.mp4')])))
         if r.request.method == 'POST':
             posts.append((path, r.request.post_data_json))
-            if path.endswith('/completions'):
+            if path=='/studio-chat/turn':
+                if state['stream']=='pending':
+                    return r.fulfill(json=dict(choices=[dict(message=dict(content='',
+                        mv_activity=dict(account=state.get('pending_owner','AcctA'),closed=True,collecting=True,inbox='b'*32)))]))
+                if state['stream']=='push':
+                    return r.fulfill(json=dict(choices=[dict(message=dict(content='开始',
+                        mv_activity=dict(account='AcctA',closed=True,inbox='a'*32)))]))
+                if state['stream']=='integrity':
+                    label='生成单视频素材失败'
+                    details='错误码 `integrity_check_failed`\n错误信息 “The video could not be made.”\n状态码 500，media_type 为 video，ok: false。'
+                    activity=dict(closed=True,task_state='已完成',title='用新图重新生成视频',
+                        steps=['已开始','已完成','子智能体 01',label],details=[dict(index=3,label=label,body=details)])
+                    data=dict(choices=[dict(delta=dict(content='又被拦下了，没产出文件。',mv_activity=activity))])
+                    return r.fulfill(content_type='text/event-stream',body='data: '+json.dumps(data)+'\n\ndata: [DONE]\n\n')
+                if state['stream']=='images':
+                    return r.fulfill(json=dict(choices=[dict(message=dict(content='',mv_activity=dict(closed=True,assets=[
+                        dict(kind='image',url='/v1/media/bamboo.png'),dict(kind='image',url='/v1/media/boat.png')]))) ]))
+
+                if state['stream'] in ('clip','no-clip'):
+                    activity=dict(closed=True)
+                    if state['stream']=='clip':activity['video']=dict(url='/v1/media/from-chat.mp4')
+                    else:activity['missing_video']=True
+                    data=dict(choices=[dict(delta=dict(content='风路过窗台',mv_activity=activity))])
+                    return r.fulfill(content_type='text/event-stream',body='data: '+json.dumps(data)+'\n\ndata: [DONE]\n\n')
+                if state['stream'] in ('unconfirmed','recovered'):
+                    info=dict(receipt,account='AcctA',inbox='a'*32) if state['stream']=='recovered' else receipt
+                    data={'choices':[{'delta':{'content':'','mv_activity':info}}]}
+                    return r.fulfill(content_type='text/event-stream',body='data: '+json.dumps(data)+'\n\ndata: [DONE]\n\n')
                 if state['stream']=='widgets':
                     data={'choices':[{'delta':{'content':'文件已准备好。\n\n私有清单\n\n空间','mv_widgets':widgets(),'mv_activity':{'step':'核对附件','account':'TEST_1'}}}]}
                     return r.fulfill(content_type='text/event-stream',body='data: '+json.dumps(data)+'\n\ndata: [DONE]\n\n')
@@ -63,9 +112,15 @@ def run(root, capture=None):
             return r.fulfill(json={'id':str(len(posts))})
         if path.startswith('/v1/media/'):
             if state['missing']:return r.fulfill(status=404)
+            if path.endswith('/bamboo.png'):
+                return r.fulfill(path=str(root/'public'/'nailong.png'))
             return r.fulfill(content_type='image/png',body=b'asset')
         if path.startswith('/v1/'):
             polls.append(path)
+            if state['job']=='local_timeout':
+                return r.fulfill(json=dict(status='failed',error='90 秒内没有取得 Muse 送达结果。为避免重复生成，已停止自动提交，请先核对原对话。'))
+            if state['job']=='unconfirmed':
+                return r.fulfill(json=dict(status='failed',error='未确认送达',account='A',mv_activity=receipt))
             if state['job']=='quota':
                 return r.fulfill(json={'status':'failed','error':'模型未生成媒体，仅返回文本:你已达到每周视频生成数量上限。'})
             if state['job']=='extended':
@@ -112,35 +167,120 @@ def run(root, capture=None):
             p.fill('.mc textarea',s)
             with p.expect_request(lambda r:r.method=='POST'):
                 p.press('.mc textarea','Enter')
-            p.wait_for_selector('.mc-row:last-child .mc-actions')
+            p.wait_for_selector('.mc-row:last-child .mc-actions, .mc-row:last-child [role=status].mc-hint')
             return posts[-1]
-        assert ask('湖里有什么？')[0].endswith('completions')
+        def restore_job(prompt, kind='image', params=None):
+            # Older releases persisted /v1 jobs. They must still resume, but
+            # the new composer must never create one or replay its POST.
+            p.evaluate("""async row=>{
+                const db=await new Promise(ok=>{const r=indexedDB.open('mv-main-conversation');r.onsuccess=()=>ok(r.result)});
+                const tx=db.transaction('turns','readwrite');
+                const time=Date.now();
+                tx.objectStore('turns').put({...row,time,attachments:[],job:{id:'job'+time}});
+                await new Promise(ok=>tx.oncomplete=ok);db.close()
+            }""",dict(kind=kind,prompt=prompt,params=params or {}))
+            p.reload()
+            p.wait_for_selector('.mc [data-act=send]')
+        assert ask('湖里有什么？')[0].endswith('/studio-chat/turn')
+        # Do not inherit the dark dashboard's pale foreground on light bubbles.
+        assert p.locator('.mc-rich p').last.evaluate('''el=>{
+            const text=getComputedStyle(el),bubble=getComputedStyle(el.closest('.mc-text'));
+            return text.color===bubble.color && text.lineHeight===bubble.lineHeight
+        }''')
         assert ask('然后呢？')[1]['messages'][1]['role']=='assistant'
         if capture:p.screenshot(path=str(capture/'chat-test.png'))
-        assert ask('生成一张小船的图片')[0].endswith('images/tasks')
+        for words in ('生成一段3秒的配音','生成一段3秒钟的视频脚本','生成一段3秒钟的音乐','怎么生成一只3秒钟的猫？'):
+            assert ask(words)[0].endswith('/studio-chat/turn'),words
+        state['stream']='clip'
+        ask('给我看刚才的那一条')
+        assert p.locator('.mc-row:last-child a[download][href$="from-chat.mp4"]').count()==1
+        assert '风路过窗台' in p.locator('.mc-row').last.inner_text()
+        state['stream']='no-clip'
+        ask('现在好了吗？')
+        assert '本轮未取回可播放的视频' in p.locator('.mc-row').last.inner_text()
+        state['stream']='normal'
+        phrase='生成一个小猫钓鱼视频，9:16宽高比，15秒'
+        assert p.locator('#mcMode option').all_text_contents()==['Muse 原生','生成图片','生成视频','续拍视频']
+        p.fill('.mc textarea','保留原生草稿')
+        p.evaluate("""()=>{const key='mv.chat.options',old=JSON.parse(sessionStorage.getItem(key));
+            sessionStorage.setItem(key,JSON.stringify({...old,mode:'chat',tools:true,ratio:'9:16',seconds:'15'}))}""")
         p.reload()
         enter()
-        assert ask('改成水彩风格')[1]['images'][0].startswith('data:image/')
-        assert ask('让它动起来，生成5秒视频')[1]['duration']==5
-        assert 'duration' not in ask('生成视频，第 5 秒转场')[1]
-        assert ask('生成一段12秒视频')[1]['duration']==12
-        assert ask('把天空换成晚霞')[1]['video_mode']=='edit'
-        p.locator('.mc-row:last-child').get_by_text('续拍',exact=True).click()
-        extension=ask('镜头转向远山')[1]
-        assert extension['video_mode']=='extend' and 'duration' not in extension
-        assert ask('续拍5秒，不要改变人物和场景')[1]['video_mode']=='extend'
-        assert ask('先不要续拍，给我两条建议')[0].endswith('completions')
-        assert ask('生成视频，画面比例9：16')[1]['aspect_ratio']=='9:16'
-        assert 'aspect_ratio' not in ask('生成视频，时间定在11:15')[1]
-        n=len(posts)
-        p.fill('.mc textarea','生成一段31秒视频')
-        p.press('.mc textarea','Enter')
-        p.locator('.mc-alert').filter(has_text='4 到 30 秒').wait_for()
-        assert n==len(posts)
-        p.fill('.mc textarea','')
+        assert p.input_value('#mcMode')=='auto' and p.input_value('.mc textarea')=='保留原生草稿'
+        assert not p.input_value('#mcRatio') and not p.input_value('#mcSec')
+        assert p.evaluate("JSON.parse(sessionStorage.getItem('mv.chat.options')).mode")=='auto'
+        for mode in ['auto','video']:
+            if not p.is_visible('#mcMode'):p.click('.mc [data-act=tools]')
+            p.select_option('#mcMode',mode)
+            if mode=='video':
+                p.select_option('#mcSec','15')
+                p.select_option('#mcRatio','9:16')
+            path,body=ask(phrase.split('，')[0] if mode=='video' else phrase)
+            assert path=='/studio-chat/turn' and body['messages'][-1]['content']==phrase
+        for text in ['生成一只3秒钟的钓鱼的猫','生成一段31秒视频','生成一张小船的图片','改成水彩风格',
+                     '先不要续拍，给我两条建议','写个视频脚本','生成视频，时间定在11:15']:
+            path,body=ask(text)
+            assert path=='/studio-chat/turn' and body['messages'][-1]['content']==text and not body['files']
+        state['stream']='push'
+        count=len(posts)
+        ask('这轮请稍后补发')
+        p.fill('.mc textarea','还没发送的文字')
+        p.locator('.mc-row:last-child a[download][href$="late.mp4"]').wait_for()
+        assert p.locator('.mc-row:last-child video').evaluate('async v=>{v.muted=true;await v.play();return v.videoWidth}')==320
+        assert p.locator('.mc-row:last-child .mc-text').all_inner_texts()==['开始','主动补发','主动补发']
+        assert p.locator('.mc-row.mine').last.locator('.mc-mood').all_inner_texts()==['🎉']
+        assert len(posts)==count+1 and p.input_value('.mc textarea')=='还没发送的文字'
+        p.reload()
+        enter()
+        assert p.locator('.mc-row:last-child .mc-text').all_inner_texts()==['开始','主动补发','主动补发']
+        assert p.locator('.mc-row.mine').last.locator('.mc-mood').all_inner_texts()==['🎉']
+        state['stream']='recovered'
+        count=len(posts)
+        ask('先未确认，后补回')
+        p.wait_for_selector('.mc-row:last-child .mc-receipt button')
+        p.wait_for_selector('.mc-row:last-child .mc-receipt',state='detached')
+        p.locator('.mc-row:last-child a[download][href$="late.mp4"]').wait_for()
+        assert len(posts)==count+1 and not p.locator('.mc-receipt').count()
+        assert p.locator('.mc-row:last-child .mc-text').all_inner_texts()==['开始','主动补发','主动补发']
+        assert p.locator('.mc-row.mine').last.locator('.mc-mood').all_inner_texts()==['🎉']
+        # Muse can put a video card on the page before its bytes are readable.
+        state['stream']='pending'
+        count=len(posts)
+        ask('先出现视频卡片')
+        assert '正在等待 Muse 返回内容' in p.inner_text('.mc-row:last-child'),p.inner_text('.mc-row:last-child')
+        p.reload()
+        enter()
+        assert '正在等待 Muse 返回内容' in p.inner_text('.mc-row:last-child')
+        state['stream']='available'
+        p.locator('.mc-row:last-child a[download][href$="late.mp4"]').wait_for()
+        assert len(posts)==count+1 and not p.locator('.mc-row:last-child .mc-hint,.mc-row:last-child .mc-text').count()
+        state['stream']='pending'
+        state['pending_owner']='AcctB'
+        ask('已经离线的页面')
+        state['stream']='orphan'
+        p.locator('.mc-row:last-child .mc-hint').filter(has_text='接收已断开').wait_for()
+        assert len(posts)==count+2
+        state['stream']='integrity'
+        _,next_body=ask('换成这张图再生成一遍')
+        assert next_body['previous_account']=='AcctB'
+        assert '已经离线的页面' not in str(next_body['messages']) and '已生成undefined' not in str(next_body['messages'])
+        assert '又被拦下了，没产出文件。' in p.inner_text('.mc-row:last-child')
+        assert not p.locator('.mc-row:last-child video').count()
+        if not p.is_visible('.mc-activity'):p.locator('.mc-shortcuts button').first.click()
+        p.locator('.mc-task').filter(has_text='用新图重新生成视频').first.click()
+        assert p.inner_text('.mc-detail-head small')=='已完成'
+        p.locator('.mc-steps').get_by_text('生成单视频素材失败',exact=True).click()
+        detail=p.inner_text('.mc-summary')
+        assert all(t in detail for t in ['integrity_check_failed','The video could not be made.','500','ok: false'])
+        p.keyboard.press('Escape')
+        p.click('.mc-side-close')
+        state['stream']='images'
+        ask('生成两张图片')
+        assert p.locator('.mc-row:last-child a[download]').count()==2,p.inner_text('.mc-row:last-child')
+        state['stream']='normal'
         p.click('.mc [data-act=tools]')
         restore=p.get_by_role('button',name='恢复自动引用',exact=True)
-        for target in ['auto','chat']:
+        for target in ['auto','image','video']:
             p.select_option('#mcMode','extend')
             assert '引用上次视频' in p.inner_text('.mc-opts')
             p.click('#mcOmit')
@@ -160,14 +300,9 @@ def run(root, capture=None):
         enter()
         assert not restore.is_visible()
         p.click('.mc [data-act=tools]')
-        p.fill('.mc textarea','分析上一张图，为什么要生成视频？')
-        assert '.png' in p.get_attribute('#mcOmit','title')
-        path,data=ask(p.input_value('.mc textarea'))
-        assert path.endswith('completions') and data['messages'][-1]['content'][1]['image_url']['url'].startswith('data:image/')
-        p.fill('.mc textarea','上一段视频里的船是什么颜色？')
-        assert '.mp4' in p.get_attribute('#mcOmit','title')
-        p.click('#mcOmit')
-        assert len(ask(p.input_value('.mc textarea'))[1]['messages'][-1]['content'])==1
+        # Native mode must not infer or silently re-upload earlier files.
+        path,data=ask('分析上一张图，为什么要生成视频？')
+        assert path=='/studio-chat/turn' and not data['files']
         p.click('.mc [data-act=library]')
         p.click('.mc-picker button[aria-label*="boat.png"]')
         p.fill('.mc textarea','保留这份草稿')
@@ -179,14 +314,17 @@ def run(root, capture=None):
         p.wait_for_selector('.mc [data-act=send]:enabled')
         assert p.input_value('.mc textarea')=='保留这份草稿' and p.locator('.mc-strip>div').count()==1
         _,data=ask('按原构图拍摄')
-        assert data['duration']==9 and data['aspect_ratio']=='3:4' and len(data['images'])==1
+        assert '3:4宽高比，9秒' in data['messages'][-1]['content'] and len(data['files'])==1
         p.set_input_files('.mc input[type=file]',{'name':'note.pdf','mimeType':'application/pdf','buffer':b'document'})
         p.reload()
         p.wait_for_selector('.mc [data-act=send]:enabled')
         p.fill('.mc textarea','总结附件')
         p.press('.mc textarea','Enter')
         p.wait_for_selector('.mc-row:last-child .mc-actions')
-        assert '文档里的船是白色的' in posts[-1][1]['messages'][-1]['content'][0]['text']
+        assert posts[-1][1]['files'][0]['data'].endswith('ZG9jdW1lbnQ=') and posts[-1][1]['messages'][-1]['content']=='总结附件'
+        p.locator('.mc-row.mine .mc-file').filter(has_text='note.pdf').last.click()
+        assert p.locator('.mc-reader a.mc-pdf').get_attribute('href').startswith('blob:')
+        p.locator('.mc-reader [aria-label="关闭文档"]').click()
         p.locator('.mc-row:last-child').hover()
         p.locator('.mc-row:last-child [aria-label="收藏回复"]').click()
         p.keyboard.press('Control+k')
@@ -211,10 +349,20 @@ def run(root, capture=None):
         state['stream']='ok'
         assert '中断测试' not in str(ask('继续聊')[1]['messages'])
         state['job']='pending'
-        p.fill('.mc textarea','生成一张白帆船的图片')
         n=len(posts)
-        p.press('.mc textarea','Enter')
+        restore_job('生成一张白帆船的图片')
         p.wait_for_selector('.mc-progress')
+        assert p.inner_text('.mc-live-reply')=='已收到帆船的要求'
+        p.click('.mc-progress')
+        p.locator('.mc-summary').filter(has_text='已收到帆船的要求').wait_for()
+        state['reply']='正在处理帆船的构图'
+        p.locator('.mc-summary').filter(has_text=state['reply']).wait_for(timeout=6000)
+        assert p.locator('.mc-live-reply').count()==1 and p.inner_text('.mc-live-reply')==state['reply']
+        state['sub_done']=True
+        p.locator('.mc-steps').get_by_text('等待图片文件',exact=True).wait_for(timeout=6000)
+        assert p.locator('.mc-detail-head small').inner_text()=='进行中'
+        state['sub_done']=False
+        p.keyboard.press('Escape')
         p.fill('.mc textarea','接下来再讨论')
         assert p.is_enabled('.mc-bar .send')
         p.press('.mc textarea','Enter')
@@ -230,6 +378,7 @@ def run(root, capture=None):
         assert p.locator('.mc-follow').count()==2 and not p.locator('.mc-follow small').count()
         state['job']='stale'
         p.locator('.mc-progress').filter(has_text='已换号').wait_for(timeout=6000)
+        assert not p.locator('.mc-live-reply').count()
         p.fill('.mc textarea','换号后增加水面倒影')
         p.press('.mc textarea','Enter')
         assert len(extras)==2
@@ -238,19 +387,22 @@ def run(root, capture=None):
         assert len(extras)==3 and state['last_channel']=='/studio-chat/next-media/continue'
         state['job']='completed'
         p.wait_for_selector('.mc-row:last-child .mc-actions')
-        assert len(posts)==n+1 and polls[-1]==polls[-2]
+        assert len(posts)==n and polls[-1]==polls[-2]
         state['missing']=True
+        p.locator('.mc-row:last-child').get_by_text('修改',exact=True).click()
         p.fill('.mc textarea','把上一张图改成海报')
         p.press('.mc textarea','Enter')
         p.locator('.mc-row:last-child').get_by_text('引用的原作品已不可用',exact=False).wait_for()
-        assert len(posts)==n+1
+        assert len(posts)==n
         state.update(job='failed',missing=False)
-        ask('画一张竹林')
+        restore_job('画一张竹林')
+        p.wait_for_selector('.mc-row:last-child .mc-actions')
         assert '素材格式无效' in p.inner_text('.mc-row:last-child')
         p.locator('.mc-row:last-child').get_by_text('重新编辑',exact=True).click()
         assert p.input_value('.mc textarea')=='画一张竹林'
         state['job']='offline'
-        p.press('.mc textarea','Enter')
+        p.fill('.mc textarea','')
+        restore_job('画一张竹林')
         resume=p.locator('.mc-row:last-child').get_by_role('button',name='继续查询',exact=True)
         resume.wait_for(timeout=13000)
         if not p.locator('.mc-activity').is_visible():p.locator('.mc-shortcuts button').first.click()
@@ -273,7 +425,11 @@ def run(root, capture=None):
         p.wait_for_function("document.querySelectorAll('.mc-follow').length===4")
         assert '竹林' in p.locator('.mc-row.mine').filter(has_text='保留林间薄雾').inner_text()
         assert '保留林间薄雾' not in p.locator('.mc-row.mine').last.inner_text()
-        p.click('.mc-avatar')
+        p.click('.mc-side-close')
+        p.click('.mc-working')
+        p.wait_for_selector('.mc-head',state='hidden')
+        assert not p.is_visible('.mc-detail')
+        p.locator('.mc-current .mc-task').click()
         assert '竹林' in p.inner_text('.mc-detail-head')
         p.keyboard.press('Escape')
         state['job']='final'
@@ -285,7 +441,8 @@ def run(root, capture=None):
         p.click('.mc-side-close')
         assert len(posts)==n
         state['job']='unpublished'
-        ask('画一张留白山水画')
+        restore_job('画一张留白山水画')
+        p.wait_for_selector('.mc-row:last-child .mc-actions')
         n=len(posts)
         state['job']='completed'
         p.locator('.mc-row:last-child').get_by_role('button',name='继续查询',exact=True).click()
@@ -298,9 +455,11 @@ def run(root, capture=None):
         p.locator('.mc-search').wait_for(state='detached')
         n=len(posts)
         p.set_input_files('.mc input[type=file]',{'name':'bad.pdf','mimeType':'application/pdf','buffer':b'bad'})
+        state['old_server']=True
         p.fill('.mc textarea','请总结这份文件')
         p.press('.mc textarea','Enter')
-        p.locator('.mc-row:last-child').get_by_text('无法提取正文').wait_for()
+        p.locator('.mc-row:last-child').get_by_text('当前后台尚未开放原件发送',exact=False).wait_for()
+        state.pop('old_server')
         assert n==len(posts)
         feed=p.locator('.mc-feed')
         p.wait_for_timeout(250)
@@ -321,19 +480,18 @@ def run(root, capture=None):
         p.reload()
         p.wait_for_selector('.mc-pin')
         state['job']='extended'
-        path,body=ask('续接此公仔后续的动作，让公仔坐下，然后把衣服再穿上')
-        assert path=='/v1/videos' and body['video_mode']=='extend'
-        assert len(body['images'])==1 and body['images'][0].startswith('data:video/')
-        assert '项目 825' in body['prompt'] and '坐下' in body['prompt']
+        restore_job('续接此公仔后续的动作','video',{'video_mode':'extend'})
+        p.wait_for_selector('.mc-row:last-child .mc-actions')
         assert '已换号' in p.inner_text('.mc-row:last-child')
         assert '本机合片 15 秒' in p.inner_text('.mc-row:last-child')
         state['job']='quota'
-        ask('续拍5秒，保持绿色眼睛')
-        assert '视频额度不足' in p.inner_text('.mc-row:last-child')
+        restore_job('续拍5秒，保持绿色眼睛','video',{'video_mode':'extend'})
+        p.wait_for_selector('.mc-row:last-child .mc-actions')
+        assert '你已达到每周视频生成数量上限。' in p.inner_text('.mc-row:last-child')
         p.locator('.mc-row:last-child').get_by_text('重新编辑',exact=True).click()
-        assert p.input_value('#mcMode')=='extend' and p.locator('.mc-strip>div').count()==1
-        state['job']='extended'
-        assert ask(p.input_value('.mc textarea'))==posts[-2]
+        assert p.input_value('#mcMode')=='extend'
+        path,body=ask(p.input_value('.mc textarea'))
+        assert path=='/studio-chat/turn' and '项目 825' in body['messages'][-1]['content']
         p.click('.mc-pin')
         p.locator('.mc-memory input[type=checkbox]').check()
         p.fill('.mc-memory textarea','')
@@ -366,7 +524,7 @@ def run(root, capture=None):
         ask('给我文件和语音')
         assert p.locator('.mc-row:last-child').inner_text().count('私有清单')==1
         assert '文件已准备好。' in p.locator('.mc-row:last-child').inner_text()
-        p.click('.mc-file:not(.mc-space)')
+        p.locator('.mc-row:last-child .mc-file').filter(has_text='春日散步.md').click()
         assert not p.locator('.mc-reader img').count()
         assert p.locator('.mc-reader h1').inner_text()=='春日散步'
         with p.expect_download() as download:
@@ -390,25 +548,28 @@ def run(root, capture=None):
         p.click('.mc-side-close')
         state['stream']='ok'
         p.fill('.mc textarea','保留草稿')
-        p.click('.mc-choices button:first-child')
-        assert p.input_value('.mc textarea')=='保留草稿'
-        p.fill('.mc textarea','')
+        before=len(posts)
         with p.expect_request(lambda r:r.method=='POST'):
             p.click('.mc-choices button:first-child')
         p.wait_for_selector('.mc-row:last-child .mc-actions')
+        assert len(posts)==before+1 and p.input_value('.mc textarea')=='保留草稿'
+        assert '保留草稿' not in str(posts[-1])
         assert '去海边' in str(posts[-1]) and '可选回复' in str(posts[-1])
+        p.fill('.mc textarea','')
         p.reload()
         p.wait_for_selector('.mc-choices button[aria-pressed=true]:disabled')
         assert p.locator('.mc-player audio').count()==1
         assert p.locator('.mc-row:last-child>time').get_attribute('datetime')
         # Supply one step at a time, as a live Muse stream would.
         p.set_viewport_size({'width':1440,'height':850})
-        if not p.is_visible('.mc-profile'):
+        if not p.is_visible('.mc-side'):
             p.locator('.mc-shortcuts button').first.click()
+        p.wait_for_selector('.mc-profile')
+        p.wait_for_selector('.mc-head',state='hidden')
         p.evaluate(r"""()=>{
           const original=window.fetch;
           window.fetch=(url,opts)=>{
-            if(!String(url).endsWith('/chat/completions'))return original(url,opts);
+            if(!String(url).endsWith('/studio-chat/turn'))return original(url,opts);
             return Promise.resolve(new Response(new ReadableStream({start(c){
               window.simulateStep=status=>c.enqueue(new TextEncoder().encode('data: '+
                 JSON.stringify({choices:[{delta:{mv_activity:{status}}}]})+'\n\n'));
@@ -421,23 +582,26 @@ def run(root, capture=None):
         p.wait_for_function("!!window.simulateStep")
         p.eval_on_selector('.mc [data-act=send]',"b=>b.dispatchEvent(new MouseEvent('click',{bubbles:true,cancelable:true,detail:2}))")
         assert p.is_visible('.mc-typing')
-        for label,pose,pos in [('创建清单','work','0% 0%'),('查阅视频资料','research','100% 0%'),
+        for label,pose,pos in [('创建故事文件夹','work','0% 0%'),('生成图片素材','video','100% 100%'),
+                               ('正在回复','work','0% 0%'),('核验生成剧照','video','100% 100%'),('创建清单','work','0% 0%'),('查阅视频资料','research','100% 0%'),
                                ('录制语音','audio','0% 100%'),('剪辑视频','video','100% 100%')]:
             p.evaluate('label=>window.simulateStep(label)',label)
             p.wait_for_selector('.mc.mc-poses-ready[data-mascot='+pose+']')
+            p.wait_for_function("label=>document.querySelector('.mc-wire').textContent===label",arg=label)
+            assert p.locator('.mc-wire svg').count()==1
             assert label in p.inner_text('.mc-working')==p.inner_text('.mc-wire')
-            for selector in ['.mc-avatar','.mc-portrait']:
-                assert p.is_visible(selector)
-                assert p.eval_on_selector(selector,"e=>getComputedStyle(e,'::after').backgroundPosition")==pos
+            assert not p.is_visible('.mc-avatar')
+            assert p.is_visible('.mc-portrait')
+            assert p.eval_on_selector('.mc-portrait .mc-figure',"e=>getComputedStyle(e,'::after').backgroundPosition")==pos
         p.click('.mc [data-act=send]')
         p.wait_for_selector('.mc[data-mascot]',state='detached')
         assert not p.is_visible('.mc-working')
         assert '已停止' in p.inner_text('.mc-row:last-child')
-        # A slow document parser must be cancelled before any upstream request.
+        # A slow upload preflight must be cancelled before any upstream request.
         p.evaluate("""()=>{
             const fetchBefore=window.fetch;
             window.fetch=(url,opts)=>{
-                if(!String(url).endsWith('/studio-document/pdf'))return fetchBefore(url,opts);
+                if(!String(url).endsWith('/studio-chat/capabilities'))return fetchBefore(url,opts);
                 window.reading=true;
                 return new Promise((_,reject)=>opts.signal.addEventListener('abort',()=>{
                     window.cancelled=true;reject(opts.signal.reason)
@@ -455,6 +619,25 @@ def run(root, capture=None):
             p.set_viewport_size({'width':w,'height':750})
             assert p.evaluate('document.body.scrollWidth')<=w
             assert p.is_visible('.mc textarea')
+        # In a mixed message every clip has its own reference and continuation actions.
+        p.set_viewport_size({'width':1440,'height':840})
+        p.reload()
+        p.wait_for_selector('.mc [data-act=send]:enabled')
+        state.update(stream='ok', job='completed')
+        p.set_input_files('.mc input[type=file]',[
+            dict(name='still.png',mimeType='image/png',buffer=b'still'),
+            dict(name='one.mp4',mimeType='video/mp4',buffer=b'one'),
+            dict(name='two.mp4',mimeType='video/mp4',buffer=b'two')])
+        ask('描述一下这几份素材')
+        p.reload()
+        p.wait_for_selector('.mc [data-act=send]:enabled')
+        group=p.get_by_role('group',name='素材 3 · two.mp4')
+        group.get_by_text('续拍',exact=True).click()
+        assert p.input_value('#mcMode')=='extend'
+        assert p.locator('.mc-quote [aria-label="播放视频 two.mp4"]').count()==1
+        path,data=ask('从结尾再续拍5秒')
+        assert path=='/studio-chat/turn' and '续拍视频' in data['messages'][-1]['content']
+        assert [f['data'] for f in data['files']]==['data:video/mp4;base64,dHdv']
         # Stress recovery of a long, mixed-version local conversation.
         p.set_viewport_size({'width':1440,'height':840})
         p.fill('.mc textarea','刷新保留的输入')
@@ -472,7 +655,7 @@ def run(root, capture=None):
         assert p.locator('.mc-row.mine').count()>500
         assert '仍可读取' in p.locator('#turn-501000-0').inner_text()
         print('500 turns + legacy record restored (ms)',round(p.evaluate('performance.now()')))
-        assert ask('恢复后能正常对话吗？')[0].endswith('/completions')
+        assert ask('恢复后能正常对话吗？')[0].endswith('/studio-chat/turn')
         p.once('dialog',lambda d:d.dismiss())
         p.click('.mc [data-act=menu]')
         p.click('.mc [data-act=clear]')
@@ -484,6 +667,151 @@ def run(root, capture=None):
         p.reload()
         p.wait_for_selector('.mc-empty')
         assert not p.locator('.mc-row').count()
+        assert not errors,errors
+        # Every new message, including unrelated prose and original files,
+        # must use the same live channel. Only Muse decides what to apply.
+        import base64
+        state['reply']='正在生成。\n\n风路过窗台。'
+        extras.clear()
+        state.update(job='pending',stream='ok')
+        n=len(posts)
+        restore_job('生成一只3秒钟的钓鱼的猫','video')
+        p.wait_for_selector('.mc-progress')
+        p.fill('.mc textarea','写一首爱情小诗')
+        assert '补充到当前对话' in p.locator('.mc-bar [data-act=send]').get_attribute('title')
+        p.press('.mc textarea','Enter')
+        attachments=[dict(name=name,mimeType=mime,buffer=b'original'+bytes([i]))
+                     for i,(name,mime) in enumerate([('衣服.png','image/png'),('a.mp4','video/mp4'),
+                        ('a.wav','audio/wav'),('a.pdf','application/pdf'),('notes.md','text/markdown')])]
+        p.set_input_files('.mc input[type=file]',attachments)
+        p.fill('.mc textarea','  换这件衣服。\n镜头再近一点  ')
+        p.press('.mc textarea','Enter')
+        p.set_input_files('.mc input[type=file]',attachments[-1])
+        p.click('.mc-bar .send')
+        p.wait_for_function("document.querySelectorAll('.mc-follow').length===3&&!document.querySelector('.mc-follow small')",timeout=9000)
+        assert len(posts)==n and p.is_visible('.mc-progress')
+        assert [x['text'] for x in extras]==['写一首爱情小诗','  换这件衣服。\n镜头再近一点  ','']
+        assert state['last_channel']=='/studio-chat/test-media/append-files'
+        assert [f['name'] for f in extras[1]['files']]==[a['name'] for a in attachments]
+        for file,a in zip(extras[1]['files'],attachments):
+            assert base64.b64decode(file['data'].split(',')[1])==a['buffer']
+        assert extras[2]['files']==extras[1]['files'][-1:]
+        assert not p.locator('.mc-strip>div').count()
+        state['legacy']=True
+        p.set_input_files('.mc input[type=file]',attachments[-1])
+        p.fill('.mc textarea','使用这份文件')
+        p.press('.mc textarea','Enter')
+        p.locator('.mc-follow small').filter(has_text='重启').get_by_role('button').click()
+        assert p.input_value('.mc textarea')=='使用这份文件'
+        assert p.locator('.mc-strip>div').count()==1 and len(extras)==3
+        p.locator('.mc-strip>div button').last.click()
+        p.fill('.mc textarea','')
+        state.pop('legacy')
+        state['job']='completed'
+        p.wait_for_selector('.mc-progress',state='detached',timeout=6000)
+        assert p.locator('.mc-row').last.locator('a[download][href$=".mp4"]').count()==1
+        assert '风路过窗台' in p.locator('.mc-row').last.inner_text()
+        assert len(posts)==n
+        state.pop('reply')
+        p.get_by_role('button',name='视频已就绪 · 查看作品').click()
+        assert not p.is_visible('.mc-ready-link')
+        extras.clear()
+        p.once('dialog',lambda d:d.accept())
+        p.click('.mc [data-act=menu]')
+        p.click('.mc [data-act=clear]')
+        p.wait_for_selector('.mc-empty')
+        # Manual resend creates a new turn, preserving the failed turn and any unsent draft.
+        state.update(stream='unconfirmed',job='unconfirmed')
+        p.set_input_files('.mc input[type=file]',[
+            dict(name='a.png',mimeType='image/png',buffer=b'first'),
+            dict(name='b.png',mimeType='image/png',buffer=b'second')])
+        original=ask('生成一段5秒9:16视频，两人相遇')
+        p.wait_for_selector('.mc-receipt button')
+        assert original[0]=='/studio-chat/turn' and len(original[1]['files'])==2
+        assert p.locator('.mc-row').count()==1
+        p.reload()
+        p.wait_for_selector('.mc-receipt button')
+        state['job']='completed'
+        state['stream']='ok'
+        assert ask('你好')[0].endswith('/studio-chat/turn')
+        assert p.locator('.mc-receipt span').inner_text()=='未确认送达'
+        p.fill('.mc textarea','未发送的草稿')
+        count=len(posts)
+        state['stream']='clip'
+        p.locator('.mc-receipt button').click()
+        p.locator('.mc-row:last-child').get_by_text('续拍',exact=True).wait_for()
+        assert len(posts)==count+1 and posts[-1][1]['files']==original[1]['files'] and posts[-1][1]['messages'][-1]==original[1]['messages'][-1] and p.input_value('.mc textarea')=='未发送的草稿'
+        assert p.locator('.mc-receipt').count()==1
+        state['stream']='unconfirmed'
+        ask('这条消息没有得到确认')
+        p.wait_for_selector('.mc-row:last-child .mc-receipt button')
+        assert p.locator('.mc-receipt').count()==2
+        state['stream']='ok'
+        assert ask('早上好')[0].endswith('/studio-chat/turn')
+        assert p.locator('.mc-receipt').count()==2
+        assert not errors,errors
+        state['job']='local_timeout'
+        restore_job('生成一段5秒视频','video')
+        p.wait_for_selector('.mc-row:last-child .mc-receipt button')
+        p.reload()
+        p.wait_for_selector('.mc-row:last-child .mc-receipt button')
+        assert '本地' in p.locator('.mc-row:last-child .mc-receipt span').get_attribute('title')
+        state['job']='pending'
+        state['question']=dict(id='question-id',text='背景选什么颜色？',options=['浅蓝色','杏黄色'])
+        extras.clear()
+        before=len(posts)
+        restore_job('生成一张小船的图片')
+        p.wait_for_selector('.mc-live-reply .mc-choices')
+        assert '等待你选择' in p.inner_text('.mc-row:last-child')
+        p.fill('.mc textarea','另一个草稿')
+        with p.expect_request('**/studio-chat/test-media/continue'):
+            p.locator('.mc-live-reply .mc-choices button').first.click()
+        p.wait_for_selector('.mc-answered [aria-pressed=true]')
+        state['job']='final'
+        p.wait_for_function("document.querySelector('.mc-row:last-child img')?.naturalWidth===1254",timeout=6000)
+        assert len(extras)==1 and extras[0]['question']=='question-id' and extras[0]['text']=='浅蓝色'
+        assert p.input_value('.mc textarea')=='另一个草稿' and len(posts)==before
+        p.reload()
+        p.wait_for_selector('.mc-answered [aria-pressed=true]:disabled')
+        assert not errors and len(posts)==before and len(extras)==1,errors
+        # File-only submit must bypass dictation, omit stale history,
+        # retain duplicate names and render a pure-widget response.
+        state['originals']=True
+        p.fill('.mc textarea','')
+        p.set_input_files('.mc input[type=file]',[{'name':'表.csv','mimeType':'text/csv','buffer':v} for v in (b'one',b'two')])
+        p.click('.mc [data-act=send].send')
+        p.wait_for_selector('.mc-row:last-child .mc-file')
+        path,body=posts[-1]
+        assert path=='/studio-chat/turn' and body['messages']==[dict(role='user',content='')]
+        assert [base64.b64decode(v['data'].split(',')[1]) for v in body['files']]==[b'one',b'two']
+        p.reload()
+        p.wait_for_selector('.mc-row:last-child .mc-file')
+        card=p.locator('.mc-row:last-child .mc-file').first
+        assert card.locator('td').first.inner_text()=='apple, red' and not card.locator('img').count()
+        assert p.locator('.mc-row:last-child .mc-file').last.locator('td').last.inner_text()=='4'
+        card.click()
+        p.locator('.mc-reader button[aria-label="引用"]').click()
+        path,body=ask('这张表里有几个苹果？')
+        assert path=='/studio-chat/turn' and body['files'][0]['name']=='统计.csv'
+        assert body['messages'][-1]['content'].endswith('这张表里有几个苹果？')
+        p.keyboard.press('Control+k')
+        p.locator('.mc-filters').get_by_text('文件',exact=True).click()
+        p.fill('.mc-search input','统计.csv')
+        assert '统计.csv' in p.inner_text('.mc-hits')
+        p.keyboard.press('Escape')
+        before=len(posts)
+        p.evaluate('''()=>{
+          const original=window.fetch;
+          window.fetch=(url,opts)=>String(url).endsWith('/studio-chat/capabilities')?
+            new Promise((ok,no)=>{window.checkingFiles=true;
+              opts.signal.addEventListener('abort',()=>no(opts.signal.reason))}):original(url,opts)
+        }''')
+        p.set_input_files('.mc input[type=file]',{'name':'abort.csv','mimeType':'text/csv','buffer':b'cancel'})
+        p.press('.mc textarea','Enter')
+        p.wait_for_function('window.checkingFiles===true')
+        p.click('.mc [data-act=send]')
+        p.locator('.mc-row:last-child').get_by_text('已停止',exact=False).wait_for()
+        assert len(posts)==before
         assert not errors,errors
         print('OK',root.name,len(posts))
         b.close()

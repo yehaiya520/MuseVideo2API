@@ -12,25 +12,76 @@ import reply_stream as rs
 import reply_widgets as rw
 
 def test_channels():
+    assert rs.Activity(SimpleNamespace(current_acc_id='11110abc09fe')).info['account']=='11110abc09fe'
     left,right=rs.Channel(threading.Event()),rs.Channel(threading.Event())
     assert left.key!=right.key
     for mid in ('a','a','b'):
         left.accept(rs.FollowUp(id=mid,text='追加'+mid))
     assert len(left.queue)==2 and not right.queue
+    assert not left.seal_if_empty()
     engine=Mock()
     engine._user_count.return_value=1
-    engine.page.js.side_effect=[True,[2,'追加a'],False]
+    engine._ATTACHED_COUNT_JS='0'
+    engine.page.js.side_effect=['busy',True,[2,'追加a'],False]
     turn=SimpleNamespace(engine=engine,monitor=rw.Monitor(engine,'生成橙色热气球'))
-    assert left.deliver(turn)==dict(id='a',state='sent')
+    assert left.deliver(turn)==dict(id='a',state='posted')
     assert turn.monitor.prompt=='生成橙色热气球' and turn.monitor.supplements==['追加a']
-    assert left.deliver(turn)==dict(id='b',state='rejected')
+    assert left.deliver(turn)['state']=='rejected'
     engine._send.assert_called_once_with('追加a')
-    left.stop.set()
+    assert left.seal_if_empty() and left.closed
     try:left.accept(rs.FollowUp(id='c',text='拒绝'))
     except rs.HTTPException as exc:assert exc.status_code==409
     else:raise AssertionError('closed channel accepted a followup')
 
 test_channels()
+
+def test_file_followups():
+    channel=rs.Channel(threading.Event())
+    sample='data:application/octet-stream;base64,AAEC'
+    for name in ('../other','a\\b','C:other','CON.txt','..','a:b'):
+        try:channel.accept(rs.FollowUp(id='upload',text='',files=[dict(name=name,data=sample)]))
+        except rs.HTTPException as exc:assert exc.status_code==422
+        else:raise AssertionError('invalid upload path accepted')
+    for data in ('http://localhost/file','data:image/png;base64,!!!!','file:///a'):
+        try:channel.accept(rs.FollowUp(id='upload',text='test',files=[dict(name='file',data=data)]))
+        except rs.HTTPException as exc:assert exc.status_code==422
+        else:raise AssertionError('non file payload accepted')
+    msg=rs.FollowUp(id='upload',text='',files=[dict(name='样本.wav',data=sample)]*2)
+    channel.accept(msg)
+    channel.accept(msg)
+    assert len(channel.queue)==1 and not channel.queue[0].files
+    paths=[Path(p) for p,_ in channel.uploads['upload'][1]]
+    assert paths[0]!=paths[1] and all(p.name=='样本.wav' and p.read_bytes()==bytes(range(3)) for p in paths)
+    engine=Mock()
+    engine._ATTACHED_COUNT_JS='count'
+    engine._read_composer_alert.return_value='Muse upload error'
+    engine.page.js.side_effect=lambda expr: 0 if expr=='count' else True
+    try:rs.send_files(engine,'不要只发文字',[(str(paths[0]),'hash')],lambda:False)
+    except rs.AttachmentError as exc:assert str(exc)=='Muse upload error'
+    else:raise AssertionError('text submitted after file refusal')
+    assert not engine._click_send.called and engine._clear_attachments.called
+    channel.cleanup()
+    assert not any(p.exists() for p in paths)
+
+test_file_followups()
+
+def test_file_turn():
+    e=Mock()
+    e.page.js.return_value=4
+    t=rs.Turn(e)
+    t.channel=rs.Channel(threading.Event())
+    p=rs.NativePrompt('',[rs.Upload(name='物料.csv',data='data:text/csv;base64,YQ==')])
+    assert p.strip() is p and p and str(p)==''
+    with patch.object(rs,'send_files') as send:
+        t._send(p)
+        assert send.call_count==1 and not e._send.called and t.key=={'attachment':4}
+        assert send.call_args.args[1]==''
+        f=Path(send.call_args.args[2][0][0])
+        assert f.name=='物料.csv' and f.read_bytes()==b'a'
+    t.channel.cleanup()
+    assert not f.exists()
+
+test_file_turn()
 
 def test_media_channels():
     channels,active={},{}
@@ -38,13 +89,25 @@ def test_media_channels():
     timing=SimpleNamespace(task_id='media-1',route=[{'account':'A'}],store=Mock(),confirmed={})
     first=rs.MediaTurn(engine,timing,'paper boat',None,channels,active)
     first.monitor=Mock(open=False)
+    first.monitor.finish_sample.return_value=None
     first.monitor.sample.side_effect=[dict(steps=['准备','处理'],status='处理中'),None,None]
-    first.channel.accept(rs.FollowUp(id='boat1',text='保持浅蓝色'))
+    question=dict(text='背景色？',options=['保持浅蓝色','改为白色'])
+    first.show_question(question)
+    qid=first.snapshot['question']['id']
+    first.show_question(question)
+    assert first.snapshot['question']['id']==qid
+    first.channel.accept(rs.FollowUp(id='boat1',text='保持浅蓝色',question=qid))
+    for key,label in [(qid,'改为白色'),('old','保持浅蓝色')]:
+        try:first.channel.accept(rs.FollowUp(id='extra',text=label,question=key))
+        except rs.HTTPException as exc:assert exc.status_code==409
+        else:raise AssertionError('choice was accepted twice')
     engine._user_count.return_value=1
-    engine.page.js.side_effect=[True,[2,'保持浅蓝色']]
+    engine._ATTACHED_COUNT_JS='0'
+    engine.page.js.side_effect=[True,[2,'保持浅蓝色'],[dict(current=True,receipt=dict(state='sending',text='仍在发送中'))],[dict(current=True,reply='已收到')]]
     first.tick(allow_delivery=False)
     assert len(first.channel.queue)==1 and not engine._send.called
     first.tick()
+    assert not timing.confirmed and first.snapshot['acks'][0]['receipt']['state']=='sending'
     first.show_reply('正在准备素材')
     first.channel.accept(rs.FollowUp(id='boat2',text='保留原色'))
     first.close()
@@ -60,10 +123,24 @@ def test_media_channels():
     second=rs.MediaTurn(engine,timing,'paper boat',None,channels,active)
     assert second.channel.key!=first.channel.key and not second.channel.queue
     assert second.snapshot['account']=='B' and not second.snapshot['acks']
+    assert second.snapshot['unsent']==['boat2']
     assert 'reply' not in second.snapshot
     assert second.snapshot['carried']==['boat1'] and '保持浅蓝色' not in str(second.snapshot)
     second.channel.stop.set()
     second.close()
+    assert not channels and not active
+    # The drawing worker may change owners twice between two /live polls.
+    timing.route.append({'account':'C'})
+    third=rs.MediaTurn(engine,timing,'paper boat',None,channels,active)
+    assert third.snapshot.get('unsent')==['boat2'],third.snapshot
+    third.channel.accept(rs.FollowUp(id='boat2',text='保留原色'))
+    third.channel.queue.popleft()  # now possibly posted, no longer safe to replay
+    third.channel.accept(rs.FollowUp(id='boat3',text='横版'))
+    third.close()
+    timing.route.append({'account':'D'})
+    fourth=rs.MediaTurn(engine,timing,'paper boat',None,channels,active)
+    assert fourth.snapshot.get('unsent')==['boat3']
+    fourth.close()
     assert not channels and not active
     engine._send.assert_called_once_with('保持浅蓝色')
 
@@ -100,6 +177,34 @@ with tempfile.TemporaryDirectory() as tmp:
     with sync_playwright() as pl:
         browser=pl.chromium.launch(channel='chrome',headless=True)
         page=browser.new_page()
+        page.set_content('''<div data-testid="hatch-status-panel-sliding-surface" hidden>
+          <div class="group/status-avatar">Muse<br>旧任务</div></div>
+          <div class="group/status-avatar">Muse<br>创建故事文件夹</div>''')
+        assert page.evaluate(rw.STATUS+"('素材',100,false,'',{},false)")['status']=='创建故事文件夹'
+        page.set_content("""<main>
+         <div data-testid="hatch-chat-attachment-presentation-video"><img src="old.png"></div>
+         <div data-message-author-role="user">钓鱼猫</div>
+         <div data-message-author-role="assistant">生成中</div>
+         <div data-message-author-role="user">写诗</div>
+         <div data-message-author-role="assistant">月色入怀</div>
+         <div class="group/status-avatar"><video src="logo.mp4"></video></div>
+         <aside><div data-hatch-video-wrapper><img src="wrong.png"></div></aside>
+         <div data-testid="hatch-chat-attachment-presentation-video"><img src="cat.png"></div>
+        </main>""")
+        probe=lambda keys:page.evaluate(rs.CHAT_VIDEO+'('+json.dumps(keys)+')')
+        assert probe(['钓鱼猫','写诗'])['poster'].endswith('cat.png')
+        assert not probe(['其他','写诗']) and not probe(['钓鱼猫'])
+        page.evaluate("document.querySelector('main').lastElementChild.remove()")
+        assert not probe(['钓鱼猫','写诗'])
+        page.locator('main').evaluate("""el=>el.insertAdjacentHTML('beforeend',`
+            <div class="group/msg"><div data-hatch-video-wrapper><img src="input.png"></div></div>
+            <div class="group/msg"><div data-message-author-role="user">更换衣服</div>
+              <div data-hatch-video-wrapper><video src="input.mp4"></video></div></div>
+            <div class="group/msg"><div data-message-author-role="assistant">
+              <video><source src="answer.mp4" type="video/mp4"></video></div></div>` )""")
+        grouped=probe(['钓鱼猫','写诗','更换衣服'])
+        assert grouped and grouped['src'].endswith('answer.mp4'),grouped
+        assert not probe(['钓鱼猫','写诗'])
         page.set_content('<main><div class="hatch-chat-groupable-bubble hatch-agent-bubble-bg"><p>原始回复</p><button>帮我转成竖屏720×1280</button></div></main>')
         assert json.loads(page.evaluate(engine._POLL_CHAT_JS))['txt']=='原始回复'
         page.set_content('''<main>
@@ -120,7 +225,250 @@ with tempfile.TemporaryDirectory() as tmp:
         assert not sample('另一任务').get('steps')
         assert sample('核实素材参数')['detail']==dict(index=1,label='检查时长',body='15 秒')
         assert sample('核实素材参数')['detail']==dict(index=0,label='检查素材',body='实测尺寸为 720×960。')
+        page.set_content("""<div role="dialog"><h2>已完成<br>核实素材参数</h2>
+          <div style="display:flex"><div style="width:200px">
+            <button class="items-start" aria-pressed="true" style="width:190px">已完成</button>
+            <div>子智能体 01</div><section><button class="items-start">检查素材</button></section>
+          </div><article style="width:400px"><h3>摘要</h3><p>核实 <code>clip.mp4</code></p>
+          <ul><li>文件类型：视频</li><li><strong>正常</strong></li></ul>
+          <pre><code class="language-bash">ffmpeg -i clip.mp4\n  echo ok</code></pre>
+          <img alt="帧" width="120"><button class="items-start">禁止采集</button>
+          <a href="https://example.invalid/hidden">报告</a><span hidden>不可见</span></article></div></div>""")
+        page.evaluate("""()=>{
+          const c=document.createElement('canvas');c.width=120;c.height=90;
+          document.querySelector('img').src=c.toDataURL();
+        }""")
+        assert not sample('检查素材').get('steps')
+        with tempfile.TemporaryDirectory() as tmp:
+            adapter=SimpleNamespace(page=SimpleNamespace(js=lambda script,**kw:page.evaluate(script)),
+                                    cfg=SimpleNamespace(media_dir=tmp))
+            mon=rw.Monitor(adapter,'核实素材参数')
+            mon.open=True
+            mon.last={'title':'核实素材参数'}
+            change=mon.sample(final=True)
+            assert change['steps']==['已完成','子智能体 01','检查素材'],change
+            detail=change['details'][0]
+            assert detail['heading']=='摘要' and detail['index']==0 and detail['label']=='已完成'
+            assert all(t in detail['body'] for t in ('`clip.mp4`','- 文件类型：视频','**正常**',
+                       '```bash\nffmpeg -i clip.mp4\n  echo ok\n```')),detail
+            rendered=json.dumps(change,ensure_ascii=False)
+            assert not any(t in rendered for t in ['不可见','禁止采集','example.invalid','data:image','_media','<code'])
+            asset=detail['assets'][0]
+            name=asset['url'].split('/')[-1]
+            assert rw.TASK_NAME.fullmatch(name) and not rw.TASK_NAME.fullmatch('../'+name)
+            assert (Path(tmp)/'task-previews'/name).stat().st_size==asset['bytes']
+            serve=next(route.endpoint for route in api.app.routes if getattr(route,'path','')=='/studio-task-media/{name}')
+            with patch.object(api,'CFG',adapter.cfg):
+                response=serve(name)
+                assert response.media_type=='image/png' and response.headers['x-content-type-options']=='nosniff'
+                for unsafe in ('../'+name, 'x'*40+'.svg', '0'*40+'.png'):
+                    try:serve(unsafe)
+                    except rs.HTTPException as exc:assert exc.status_code==404
+                    else:raise AssertionError(unsafe)
+            mon.sample(final=True)
+            assert len(list((Path(tmp)/'task-previews').iterdir()))==1
+            mon.last['steps']=['子智能体 01','检查素材','检查素材','子智能体 02','检查素材']
+            mon.details={i:dict(index=i,label='检查素材',body=str(i)) for i in (1,2,4)}
+            mon.align(['已完成',*mon.last['steps']])
+            assert {i:d['body'] for i,d in mon.details.items()}=={2:'1',3:'2',5:'4'}
+            assert mon.finish_sample(SimpleNamespace(is_set=lambda:True)) is None
+            page.set_content('''<main>
+                <div data-testid="hatch-chat-attachment-presentation-image"><img alt="旧图"></div>
+                <div data-message-author-role="user">山湖视频</div>
+                <div class="group/msg"><div data-testid="hatch-chat-attachment-presentation-image"><img alt="上传"></div>
+                    <div data-message-author-role="user">再检查一次</div></div>
+                <aside><div data-testid="hatch-chat-attachment-presentation-image"><img alt="侧栏"></div></aside>
+                <div data-testid="hatch-chat-attachment-presentation-image"><img alt="关键帧"><span><img alt="后续帧"></span></div>
+                <div role="dialog"><div data-testid="hatch-chat-attachment-presentation-image"><img alt="其他任务"></div></div></main>''')
+            page.evaluate("""async()=>{
+              const c=document.createElement('canvas');c.width=120;c.height=90;
+              for(const img of document.images){
+                if(img.alt==='后续帧')c.getContext('2d').fillRect(0,0,12,9);
+                img.src=c.toDataURL();await img.decode()
+              }
+            }""")
+            assert not mon.media.from_reply(adapter,['错误内容','再检查一次'])
+            matched=mon.media.from_reply(adapter,['山湖视频','再检查一次'])
+            assert [a['name'] for a in matched]==['关键帧','后续帧']
+            assert matched[0]['url']==asset['url'] and matched[0]['url']!=matched[1]['url']
+            assert rw.TaskMedia().from_reply(adapter,['山湖视频','再检查一次'])[0]['bytes']==asset['bytes']
+        page.set_content("""<div class="group/msg"><div class="hatch-chat-groupable-bubble chat-user-bubble">生成视频</div></div>
+         <div class="group/msg"><div class="hatch-chat-groupable-bubble hatch-agent-bubble-bg">label.pdf</div>
+         <div style="white-space:pre" class="hatch-chat-groupable-bubble chat-user-bubble">你：\n\nThank you.\n\n\n\n查收附件</div></div>
+         <div class="group/msg"><div class="hatch-chat-groupable-bubble hatch-agent-bubble-bg">收到三份</div></div>
+         <div class="group/msg"><button class="hatch-chat-groupable-bubble"><img src="shirt.png"></button></div>
+         <div class="group/msg"><div class="hatch-chat-groupable-bubble hatch-agent-bubble-bg">黄星</div></div>""")
+        from delivery import RECEIPTS
+        keys=['生成视频',{'caption':'查收附件'},{'attachment':0}]
+        result=page.evaluate(RECEIPTS,keys)
+        assert [p.get('reply') for p in result]==['','收到三份','黄星'],result
+        for sep in ('\n\n','\n\n\n\n'):
+            page.locator('.chat-user-bubble').last.evaluate('(e,s)=>e.textContent=s','你：\n\nThank you.'+sep+'查收附件')
+            assert page.evaluate(RECEIPTS,keys)[1].get('reply')=='收到三份'
+            assert not page.evaluate(RECEIPTS,[{'caption':'附件'}])[0]['current']
+        # File-only first message, then a second question. Cards on either
+        # side belong to this request, but earlier files/options do not.
+        def card(name):
+            return (f'<div data-testid="hatch-chat-attachment-presentation-file">'
+                    f'<span data-testid="hatch-chat-file-card-{name.encode().hex()}"></span></div>')
+        page.set_content(card('old.csv')+'<div class="group/msg"><img src="local.png"></div>'+
+            card('a.csv')+card('a.pdf')+'<div class="hatch-chat-groupable-bubble hatch-agent-bubble-bg"><button>旧选择</button></div>'
+            '<div class="hatch-chat-groupable-bubble chat-user-bubble">再来一份</div>'+card('简报.md')+
+            '<aside>'+card('hidden.csv')+'</aside>')
+        keys=[{'attachment':0},'再来一份']
+        files=page.evaluate(rw.scope(rw.INSPECT,keys))
+        assert [(x['name'],x['index']) for x in files]==[('a.csv',0),('a.pdf',1),('简报.md',2)],files
+        assert page.evaluate(rw.scope(rw.INSPECT,['不属于本轮']))==[]
+        assert page.evaluate(rw.scope(rw.INSPECT,['再来一份']))[0]['name']=='简报.md'
+        page.set_content('<div class="hatch-chat-groupable-bubble chat-user-bubble">生成表格</div>'
+            '<div class="hatch-chat-groupable-bubble hatch-agent-bubble-bg">已生成</div>'
+            '<div data-testid="hatch-chat-attachment-presentation-file">'
+            '<div class="hatch-chat-groupable-bubble hatch-agent-bubble-bg">first.csv<br>CSV</div></div>')
+        assert page.evaluate(RECEIPTS,['生成表格'])[0]['reply']=='已生成'
+        # Replies after the original stream closes are observed, never sent.
+        class Page:
+            def js(self,script,**kwargs):return page.evaluate(script)
+        owner=SimpleNamespace(page=Page(),current_acc_id='active')
+        page.set_content('<div data-message-author-role="user">测试</div>'
+                         '<div data-message-author-role="assistant">第一条</div>')
+        before=rs.reply_snapshot(owner.page,['测试'])
+        assert before['texts']==['第一条'],before
+        turn=SimpleNamespace(key='测试',posted=[],engine=owner,channel=SimpleNamespace(hashes=set()),
+                             monitor=rw.Monitor(owner,'测试'))
+        listener=rs.Inbox(turn,before,None)
+        page.evaluate("""()=>document.body.insertAdjacentHTML('beforeend',
+            '<aside><div data-message-author-role="assistant">旧任务</div></aside>'+
+            '<div data-message-author-role="assistant">model_overloaded</div>'.repeat(2))""")
+        listener.sample()
+        listener.sample()
+        item=listener.read(rs.InboxRequest(token=listener.token,revision=0))
+        assert item['revision']==1 and item['changes']['bubbles']==['第一条','model_overloaded','model_overloaded'],item
+        page.evaluate("""()=>document.body.insertAdjacentHTML('beforeend',
+           '<div data-message-author-role="assistant"><video src="https://example.invalid/late1.mp4"></video>'+
+           '<video src="https://example.invalid/late2.mp4"></video></div>')""")
+        turn.monitor.last.update(title='这轮任务',task_state='已完成',steps=['已开始','已完成'])
+        with patch.object(turn.monitor,'finish_sample',return_value={'task_state':'已完成'}) as refresh, \
+                patch.object(rs,'take_video',side_effect=lambda eng,c,*args:dict(url=c['src'])) as take:
+            listener.sample()
+            listener.sample()
+            assert take.call_count==2 and refresh.call_count==1
+        received=listener.read(rs.InboxRequest(token=listener.token,revision=1))
+        assert received['changes']['task']['task_state']=='已完成'
+        assert received['revision']==2 and [v['url'].split('/')[-1] for v in received['changes']['videos']]==['late1.mp4','late2.mp4']
+        page.evaluate("""()=>document.body.insertAdjacentHTML('beforeend',
+            '<div data-message-author-role="user">别的消息</div><div data-message-author-role="assistant">不能串台</div>')""")
+        listener.sample()
+        assert not listener.read(rs.InboxRequest(token=listener.token,revision=2))['changes']
+        assert 'bubbles' not in received['changes']  # only changed fields since revision 1
+        # A task can finish independently of the answer. An in-progress panel
+        # should be revisited, without rewriting the chat or redownloading video.
+        page.set_content('<div data-message-author-role="user">测试</div>'
+                         '<div data-message-author-role="assistant">第一条</div>')
+        turn.monitor.last.update(task_state='进行中')
+        follow=rs.Inbox(turn,before,None)
+        def finish(_):
+            turn.monitor.last.update(task_state='已完成')
+            return {'task_state':'已完成'}
+        with patch.object(turn.monitor,'finish_sample',side_effect=finish) as probe_task:
+            follow.sample()
+            follow.sample()
+            assert probe_task.call_count==1 and list(follow.update)==['task']
+            assert follow.update['task']['task_state']=='已完成'
+        # Choices mounted after the text are not part of the reply body.
+        page.evaluate("""()=>document.querySelector('[data-message-author-role=assistant]').insertAdjacentHTML('beforeend',
+            '<button>茶</button><div role="radio">咖啡</div>')""")
+        follow.sample()
+        assert follow.update['widgets']==[dict(kind='choices',options=['茶','咖啡'])],follow.update
+        assert rs.reply_snapshot(owner.page,['测试'])['texts']==['第一条']
+        page.set_content('<div data-message-author-role="user">测试</div>'
+                         '<div data-message-author-role="user">再来</div>'
+                         '<span role="status">未确认送达</span>')
+        turn.channel.pending={'f1':None}
+        turn.channel.posted_keys={'f1':'再来'}
+        turn.posted=['再来']
+        late=rs.Inbox(turn,None,[])
+        late.sample()
+        assert late.update['acks'][0]['receipt']['text']=='未确认送达'
+        page.evaluate("""()=>document.querySelector('[role=status]').outerHTML='<div data-message-author-role="assistant">已收到补充</div>'""")
+        late.sample()
+        assert late.update['acks']==[dict(id='f1',state='sent')] and not late.pending
+        assert late.update['bubbles']==['已收到补充']
+        # A short reply followed by a longer reply with the same opening
+        # is two real bubbles. The assistant's mood belongs to the user row.
+        def mood_badge(value):
+            return f'<span role="img" aria-label="助手心情：{value}"><span>{value}</span></span>'
+        def sent_group(text,badge):
+            return ('<div class="group/msg"><div class="hatch-chat-groupable-bubble bg-chat-user-bubble">'
+                    +text+'</div>'+badge+'</div>')
+        def assistant(text):
+            return '<div class="hatch-chat-groupable-bubble hatch-agent-bubble-bg">'+text+'</div>'
+        page.set_content(sent_group('前一条',mood_badge('❌'))+sent_group('谢谢',mood_badge('🎉'))+
+                         assistant('很高兴。')+assistant('<p>很高兴。</p><p>下次见。</p>'))
+        snap=rs.reply_snapshot(owner.page,['谢谢'])
+        assert snap['texts']==['很高兴。','很高兴。\n\n下次见。'],snap
+        assert snap.get('moods')==['🎉'],snap
+        assert not rs.reply_snapshot(owner.page,['前一条'])
+        assert rs.reply_snapshot(owner.page,['谢谢'],moods_only=True)=={'moods':['🎉']}
+        page.set_content(sent_group('谢谢','')+sent_group('谢谢','<div hidden>'+mood_badge('🤔')+'</div>')+
+                         assistant('🎉'))
+        mood_turn=SimpleNamespace(key='谢谢',posted=['谢谢'],engine=owner,monitor=rw.Monitor(owner,'谢谢'),
+                                  channel=SimpleNamespace(hashes=set(),posted_keys={'f1':'谢谢'},pending={}))
+        first=rs.reply_snapshot(owner.page,['谢谢','谢谢'])
+        assert first.get('moods')==[] and first['texts']==['🎉']
+        listener=rs.Inbox(mood_turn,first,None)
+        page.evaluate("""badge=>document.querySelectorAll('[class~="group/msg"]')[1].insertAdjacentHTML('beforeend',badge)""",
+                      mood_badge('👍🏽'))
+        listener.sample()
+        listener.sample()
+        assert listener.revision==1 and listener.update=={'moods':[{'id':'f1','text':'👍🏽'}]},listener.update
+        page.evaluate("""()=>document.querySelectorAll('[class~="group/msg"]')[1].lastChild.remove()""")
+        listener.sample()
+        assert listener.revision==2 and listener.update['moods']==[]
+        print('Repeated native openings and assistant moods on the exact user send passed')
+        # The second of two identical captions can be acknowledged first.
+        # Later polls must not attribute that same reply to the first caption.
+        page.set_content('<div data-message-author-role="user">测试</div>'
+                         '<div data-message-author-role="user">再来</div><span role="status">未确认送达</span>'
+                         '<div data-message-author-role="user">再来</div><div data-message-author-role="assistant">收到第二条</div>')
+        active=rs.Channel(None)
+        active.posted_keys={'one':'再来','two':'再来'}
+        active.pending={k:(SimpleNamespace(id=k,text='再来'),None) for k in active.posted_keys}
+        confirmed={}
+        active.refresh(turn,confirmed,True)
+        assert list(confirmed)==['two'] and list(active.pending)==['one']
+        assert not active.refresh(turn,confirmed,True) and list(confirmed)==['two']
+        page.evaluate("""()=>document.querySelector('[role=status]').outerHTML='<div data-message-author-role="assistant">收到第一条</div>'""")
+        assert active.refresh(turn,confirmed,True)==[dict(id='one',state='sent')]
+        # Separate videos can deliberately use the same cover.
+        page.set_content('<div data-message-author-role="user">测试</div><div data-message-author-role="assistant">'+
+            ''.join(f'<div data-hatch-video-wrapper><img src="same.png"><video src="take{i}.mp4"></video></div>' for i in (1,2))+'</div>')
+        assert len(page.evaluate(rs.CHAT_VIDEO+'(["测试"],true)'))==2
+        page.set_content("""<div role="dialog"><header>已完成</header><h1>用新图重新生成视频</h1>
+          <div style="display:flex"><div style="width:200px">
+            <button class="items-start" aria-pressed="true">生成单视频素材失败</button>
+          </div><article style="width:400px"><h2>生成单视频素材失败</h2>
+          <p>错误码 <code>integrity_check_failed</code></p><p>The video could not be made.</p>
+          <p>状态码 500，media_type 为 video，ok: false</p></article></div></div>""")
+        r=sample('用新图重新生成视频')
+        assert r['task_state']=='已完成' and 'integrity_check_failed' in r['detail']['body'] and '500' in r['detail']['body'],r
         browser.close()
+    # Run the native stream generator against a missing receipt and a later,
+    # unrelated reply. No synthetic reply and no second upstream submission.
+    clock=[0.]
+    def delayed_tick(_):
+        clock[0]+=.25
+    def status(*_):
+        text='仍在发送中' if clock[0]<1 else '未确认送达'
+        return [dict(current=True,later=True,receipt=dict(
+            state='sending' if clock[0]<1 else 'unconfirmed',text=text))]
+    sent=[]
+    with patch.object(engine,'_send',sent.append), patch.object(engine,'_poll_chat',lambda:(int(bool(sent)),'你好' if sent else '',False)), \
+         patch.object(rs,'read_receipts',status), patch.object(rw.Monitor,'sample',return_value=None), \
+         patch('time.sleep',delayed_tick), patch('time.monotonic',lambda:clock[0]):
+        chunks=list(engine._chat_stream_turn('demo',60,None))
+    assert sent==['demo'] and not ''.join(chunks)
+    assert chunks[-1].info['closed'] and chunks[-1].info['receipt']['text']=='未确认送达'
+    assert any(c.info.get('receipt',{}).get('state')=='sending' for c in chunks)
     def replay(events):
         frames=iter([(0,'',False)]+[(n,s,True) for n,s in events]+[(*events[-1],False)]*14)
         result=''
@@ -143,3 +491,184 @@ with tempfile.TemporaryDirectory() as tmp:
     assert replay([(1,'第一段。'),(2,'第二段。'),(2,'第二段。第三句。')])=='第一段。\n\n第二段。第三句。'
     assert replay([(1,'好，好，好。\n\nabc\nabc')])=='好，好，好。\n\nabc\nabc'
     print('DOM controls, replayed snapshots, revisions, multi-bubble, intentional repeats OK')
+    # A quiet but active render can outlive the upstream text-only stability
+    # guard of 1,500 identical polls. No extra user sends or synthetic text.
+    sent=[]
+    clock=[0.]
+    def delayed_video():
+        if not sent:return (0,'',False)
+        return 1,'正在生成视频',clock[0]<115
+    def advance(sec):
+        clock[0]+=sec
+    def video_card(turn):
+        return {'src':'late'} if clock[0]>=115 else None
+    with patch.object(engine,'_send',sent.append),patch.object(engine,'_poll_chat',delayed_video), \
+            patch.object(type(engine),'page',new=object()),patch.object(rs,'chat_card',video_card), \
+            patch.object(rs,'take_video',return_value={'filename':'late.mp4'}), \
+            patch.object(rs,'collect',return_value=[]),patch.object(rs,'read_receipts',return_value=[]), \
+            patch.object(rw.Monitor,'sample',return_value=None),patch('time.sleep',advance), \
+            patch('time.monotonic',lambda:clock[0]),patch('time.time',lambda:clock[0]):
+        chunks=list(engine._chat_stream_turn('等候成片',180,threading.Event()))
+    assert sent==['等候成片'] and ''.join(chunks)=='正在生成视频' and clock[0]>=115
+    assert chunks[-1].info['video']['filename']=='late.mp4'
+    # Native idle reminders do not close the active stream or resend the prompt.
+    clock[0]=0
+    class Stop:
+        def wait(self,sec):
+            clock[0]+=30 if clock[0]<3600 else .3
+            return clock[0]>3660
+    turn=Mock()
+    turn.snapshot=turn.out=''
+    turn.native_busy=True
+    turn.delivery_stopped=False
+    turn.observed=0
+    turn.base=(0,'')
+    def slow_poll():
+        turn.latest={}
+        if clock[0]>3600:
+            turn.native_busy=False
+            turn.snapshot=turn.out='迟到的回复'
+    turn._poll_chat.side_effect=slow_poll
+    with patch('time.monotonic',lambda:clock[0]):
+        ticks=[turn.latest for _ in rs.native_events(turn,'只发送一次',Stop())]
+    turn._send.assert_called_once_with('只发送一次')
+    assert sum(bool(t.get('waiting')) for t in ticks)>=60 and turn.out=='迟到的回复' and clock[0]<3660
+    print('Late chat media after >1500 unchanged polls recovered exactly once')
+
+    # A mood alone must not close the receive channel before Muse speaks.
+    clock[0]=0
+    waiting=Mock()
+    waiting.snapshot=waiting.out=''
+    waiting.native_busy=waiting.delivery_stopped=False
+    waiting.observed=0
+    waiting.base=(0,'')
+    waiting.posted=[]
+    waiting.moods=[]
+    waiting.channel.posted_keys={}
+    def poll_mood():
+        waiting.latest={}
+        if clock[0]>60:
+            waiting.snapshot=waiting.out='晚到的正文'
+    waiting._poll_chat.side_effect=poll_mood
+    with patch('time.monotonic',lambda:clock[0]),patch.object(rs,'chat_cards',return_value=[]), \
+         patch.object(rs,'reply_snapshot',return_value={'moods':['🎉'],'texts':[]}):
+        badges=[e.info['moods'] for e in rs.native_events(waiting,'开始',Stop()) if isinstance(e,rs.Activity)]
+    assert badges==[[dict(id='',text='🎉')]] and waiting.out=='晚到的正文'
+    waiting._send.assert_called_once_with('开始')
+
+    # Reproduce a 5s partial result followed by the final 10s video.
+    # Deliberately keep Muse busy, with no second user input.
+    def live_video_turn(streaming):
+        clock[0]=0
+        sent.clear()
+        class Session:
+            def wait(self,secs):
+                clock[0]+=secs
+                return clock[0]>45
+            def is_set(self):return False
+        test_stop=Session()
+        prompt=rs.ContextPrompt('分两段交付')
+        prompt.listen=True
+        relay=rs.ChatRelay(prompt)
+        def wait_for_final():
+            if not sent:return 0,'',False
+            if streaming and clock[0]<24:
+                return 1,'正在回复 '+str(int(clock[0]*2)),False
+            return 1,'仍在处理' if clock[0]<20 else '已发出',clock[0]<24
+        def videos(turn):
+            return [dict(src='',poster=name) for sec,name in [(2,'part'),(20,'final')] if sec<=clock[0]]
+        def take(eng,card,*args):
+            return dict(url='/v1/media/'+card['poster']+'.mp4')
+        token=rs._chat_relay.set(relay)
+        try:
+            with patch.object(engine,'_send',sent.append),patch.object(engine,'_poll_chat',wait_for_final), \
+                 patch.object(type(engine),'page',new=object()),patch.object(rs,'chat_cards',videos), \
+                 patch.object(rs,'take_video',side_effect=take) as fetch,patch.object(rs,'collect',return_value=[]), \
+                 patch.object(rs,'reply_snapshot',return_value={'texts':['已发出']}), \
+                 patch.object(rs,'read_receipts',return_value=[]),patch.object(rw.Monitor,'sample',return_value=None), \
+                 patch.object(rw.TaskMedia,'from_reply',return_value=[]),patch('time.monotonic',lambda:clock[0]):
+                packets=[(clock[0],e.info) for e in engine._chat_stream_turn(prompt,180,test_stop) if hasattr(e,'info')]
+                results=[(t,d['video']['url'],d.get('closed')) for t,d in packets if d.get('video')]
+                assert [url for t,url,_ in results]==['/v1/media/part.mp4','/v1/media/final.mp4'],results
+                assert results[0][0]<6 and results[1][0]<24 and not any(r[2] for r in results),results
+                assert len(sent)==1 and relay.inbox
+                relay.inbox.sample()
+                assert fetch.call_count==2
+        finally:
+            rs._chat_relay.reset(token)
+    live_video_turn(False)
+    # Streaming text without a mounted Stop button must not hide a video either.
+    live_video_turn(True)
+    print('Live partial and final videos delivered without a follow-up, no duplicate on passive reads')
+    # One poster can still be loading when a second, playable card arrives.
+    tracker=rs.TurnVideos()
+    source=SimpleNamespace(engine=engine,channel=SimpleNamespace(hashes=set()),monitor=Mock(open=True))
+    cards=[dict(src='',poster='one'),dict(src='second',poster='two')]
+    with patch.object(rs,'take_video',side_effect=[None,dict(url='second'),dict(url='first')]) as fetch, \
+         patch('time.monotonic',return_value=11):
+        assert not list(tracker.collect(source,cards[:1],lambda:False))
+        assert list(tracker.collect(source,cards,lambda:False))==[dict(url='second')]
+        source.monitor.finish.assert_called_once_with(False)
+        assert not list(tracker.collect(source,cards,lambda:False))
+        cards[0]['src']='first'
+        assert list(tracker.collect(source,cards,lambda:False))==[dict(url='first')]
+        assert not list(tracker.collect(source,cards,lambda:False))
+        assert fetch.call_count==3
+
+
+    # A production status can precede a separate answer with no Stop button.
+    # It is Muse's observed activity, never the user's wording, that matters.
+    def late_after_answer(action):
+        sent.clear()
+        clock[0]=0.
+        def reply():
+            return (1,'银河落在窗前。',False) if sent else (0,'',False)
+        with patch.object(engine,'_send',sent.append),patch.object(engine,'_poll_chat',reply), \
+                patch.object(type(engine),'page',new=object()),patch.object(rs,'chat_card',video_card), \
+                patch.object(rs,'take_video',return_value={'filename':'late.mp4'}), \
+                patch.object(rs,'collect',return_value=[]),patch.object(rs,'read_receipts',return_value=[]), \
+                patch.object(rw.Monitor,'sample',side_effect=lambda **kw:dict(status=action) if clock[0]<.1 else None), \
+                patch('time.sleep',advance),patch('time.monotonic',lambda:clock[0]),patch('time.time',lambda:clock[0]):
+            chunks=list(engine._chat_stream_turn('制作视频这个词怎么念',180,threading.Event()))
+        assert len(sent)==1 and ''.join(chunks)=='银河落在窗前。'
+        return any(getattr(c,'info',{}).get('video') for c in chunks)
+    assert not late_after_answer('正在回复') and clock[0]<5
+    assert late_after_answer('制作视频')
+    assert late_after_answer('制作郁金香视频')
+    assert not late_after_answer('正在制作视频脚本') and clock[0]<5
+    # A busy upstream can report a final failure without using the word 失败.
+    # Its stop button has disappeared. Don't wait until the ten-minute deadline.
+    def poll_result(reply):
+        owner=Mock()
+        owner._poll_chat.return_value=(2,reply,False)
+        turn=rs.Turn(owner)
+        turn.posted=['再写一首诗']
+        turn.base=(0,'')
+        turn.expect_video=True
+        turn.monitor=Mock()
+        turn.monitor.sample.return_value=None
+        turn.video_deadline=float('inf')
+        with patch.object(rs,'chat_card',return_value=None):
+            return turn._poll_chat()[-1]
+    assert not poll_result('这次视频没生成成功，服务繁忙，暂时没有可播放成片。稍等几分钟后可以重新生成。')
+    assert poll_result('上次视频没生成成功，我正在重试生成视频。')
+    assert poll_result('银河流向哪里？星光落在窗前。')
+    assert not poll_result('生成失败，需要重试吗？')
+
+    # Reproduce the native notice/upgrade control captured in a real A -> B run.
+    limit='你已达到每周视频生成数量上限。立即升级即可创建更多视频。'
+    for msg,retry in [('好的，正在为你生成。\n\nMuse：\n\n'+limit+'\n\n没有产出 MP4。',True),
+                      ('举例说明：\n'+limit,False),('额度已恢复。',False)]:
+        token=rs._chat_relay.set(rs.ChatRelay('测试'))
+        sent=[]
+        try:
+            with patch.object(engine,'_send',sent.append), \
+                 patch.object(engine,'_poll_chat',lambda:(1,msg,False) if sent else (0,'',False)), \
+                 patch.object(rs,'read_receipts',return_value=[]),patch.object(rs,'chat_card',return_value=None), \
+                 patch.object(rw.Monitor,'sample',return_value=None),patch('time.sleep',lambda _:None), \
+                 patch.object(rs,'collect',return_value=[{'kind':'choices','options':['升级']},{'kind':'notice','text':'提示'}]):
+                try:list(engine._chat_stream_turn('测试',60,threading.Event()))
+                except api.MuseQuotaExhaustedError:assert retry
+                else:assert not retry
+        finally:rs._chat_relay.reset(token)
+    print('Quota with upgrade controls and quoted advice correctly separated')

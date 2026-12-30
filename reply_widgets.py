@@ -1,35 +1,64 @@
 """Read rich replies from this app's isolated Muse chat before the turn closes."""
 import base64
 import json
-from pathlib import Path
+import re
+import threading
 import time
+from pathlib import Path
 
-# Only consider controls *after* the latest user bubble. Never follow links
-# in message text. File downloads use the built-in Markdown editor only.
+from delivery import CAPTION_MATCH, FILE_GROUPS
+
+# A single Muse request may span several sends. Check the entire ordered
+# sequence before opening a card. Never open links found in message text.
+TURN_USERS = r"""(keys=>{
+ const user='.hatch-chat-groupable-bubble[class*=chat-user-bubble],.hatch-chat-groupable-bubble[class*=hatch-user-bubble-bg],[data-message-author-role=user]';
+ const outside='aside,nav,form,dialog,[role=dialog],[hidden],[aria-hidden=true],[class*="group/status-avatar"],[data-testid^=hatch-status-panel],[data-testid^=hatch-side-chats]';
+ const groups=keys.some(k=>k?.attachment!=null)?__GROUPS__:[];
+ const users=[...document.querySelectorAll(user)].filter(e=>!e.closest(outside))
+   .concat(keys.map(k=>groups[k?.attachment]).filter(Boolean))
+   .sort((a,b)=>a===b?0:(a.compareDocumentPosition(b)&4)?-1:1).slice(-keys.length);
+ if(users.length!==keys.length||!users.every((e,i)=>{
+   if(keys[i]?.attachment!=null)return groups[keys[i].attachment]===e;
+   const s=e.innerText||'',matches=t=>t.replace(/\s+/g,'').slice(0,512)===keys[i];
+   const plain=s.replace(/^\s*(?:你|您|You)\s*[:：][ \t]*\n+/i,'');
+   if(keys[i]?.caption)return __CAPTION__(plain,keys[i].caption);
+   return matches(s)||matches(plain)
+ }))return null;
+ return users
+})""".replace('__GROUPS__',FILE_GROUPS).replace('__CAPTION__',CAPTION_MATCH)
+
 SCAN = r"""
-const user = [...document.querySelectorAll('div.hatch-chat-groupable-bubble[class*=chat-user-bubble]')].pop();
+const outside='form,aside,nav,dialog,[role=dialog],[hidden],[aria-hidden=true],[data-testid^=hatch-status-panel],[data-testid^=hatch-side-chats]';
+const keys=/*turn*/null;
+const users=keys?__USERS__(keys):[...document.querySelectorAll('div.hatch-chat-groupable-bubble[class*=chat-user-bubble]')].slice(-1);
+const user=users?.[0];
 if (!user) return [];
-const parts = [...document.querySelectorAll('div.hatch-chat-groupable-bubble[class*=hatch-agent-bubble-bg], [data-testid="hatch-chat-attachment-presentation-audio"],[data-testid="hatch-chat-attachment-presentation-file"]')]
-  .filter(e=>user.compareDocumentPosition(e)&4 && !user.contains(e) && !e.closest('form,[class*=chat-user-bubble]'));
-"""
+const uploads=keys?.some(k=>k?.attachment!=null)?__GROUPS__:[];
+const parts = [...document.querySelectorAll('div.hatch-chat-groupable-bubble[class*=hatch-agent-bubble-bg], [data-message-author-role=assistant], [data-testid="hatch-chat-attachment-presentation-audio"],[data-testid="hatch-chat-attachment-presentation-file"]')]
+  .filter(e=>user.compareDocumentPosition(e)&4 && !users.some(u=>u.contains(e)) &&
+    !uploads.some(u=>u.contains(e)) && !e.closest(outside+',[class*=chat-user-bubble]') &&
+    !e.closest('[class~="group/msg"]')?.querySelector('[class*=chat-user-bubble],[data-message-author-role=user]'));
+""".replace('__GROUPS__',FILE_GROUPS).replace('__USERS__',TURN_USERS)
 INSPECT = '(()=>{' + SCAN + r"""
 const result=[];
+let fileIndex=0;
 for(const [index,el] of parts.entries()){
   if(el.matches('div[role=button][aria-label]')&&el.querySelector('img')&&/(空间|Space)$/i.test(el.innerText.trim())){
     result.push({kind:'space',index,name:el.ariaLabel.slice(0,120)})
   }else if(el.dataset.testid?.endsWith('presentation-file')){
+    const slot=fileIndex++;
     const card=el.querySelector('[data-testid^="hatch-chat-file-card-"]');
-    if(!card)continue;
+    if(!card){result.push({kind:'notice',text:'文件卡片无法识别，请在 Muse 查看原件。'});continue}
     const id=card.dataset.testid.split('-').pop();
     const name=new TextDecoder().decode(Uint8Array.from(id.match(/[a-f0-9]{2}/gi)||[],s=>parseInt(s,16))).split('/').pop();
-    if(/\.(md|markdown)$/i.test(name))result.push({kind:'markdown',index,name});
+    result.push({kind:/\.(md|markdown)$/i.test(name)?'markdown':'document',index:slot,name});
   }else if(el.dataset.testid?.endsWith('presentation-audio')){
     result.push({kind:'audio',index});
   }else{
-    const options=[...el.querySelectorAll('button,[role="button"],[data-testid*="quick-reply"],[data-testid*="suggestion"]')]
-      .filter(b=>b.getClientRects().length&&!b.closest('pre,code,a')&&!b.disabled&&b.ariaDisabled!=='true')
+    const options=[...el.querySelectorAll('button,[role="button"],[role=radio],[data-testid*="quick-reply"],[data-testid*="suggestion"]')]
+      .filter(b=>b.getClientRects().length&&!b.closest('pre,code,a,[data-pel-click="text_with_button_click"],[aria-disabled=true],[disabled],[inert],[aria-checked=true],[aria-pressed=true]'))
       .map(b=>b.innerText.trim()).filter(t=>t&&t.length<=250);
-    if(options.length)result.push({kind:'choices',options:[...new Set(options)].slice(0,12)});
+    if(options.length&&(users.at(-1).compareDocumentPosition(el)&4))result.push({kind:'choices',options:[...new Set(options)].slice(0,12)});
     const bold=[...el.querySelectorAll('strong,b,h1,h2,h3,[class*=font-bold],[class*=font-semibold]')]
       .filter(b=>!b.closest('button,pre,code')).map(b=>b.innerText?.trim()).filter(t=>t&&t.length<=240);
     if(bold.length)result.push({kind:'format',bold:bold.slice(0,60)});
@@ -54,14 +83,18 @@ if(target.dataset.testid?.endsWith('presentation-file')){
   if(!card)return;
   card.click();
   try{
-    const more=await waitFor(()=>[FILENAME,FILENAME.replace(/\.(md|markdown)$/i,'')].includes(byId('file-name')?.innerText.trim())&&byId('more-actions'));
-    if(!more)return;
+    const more=await waitFor(()=>[FILENAME,FILENAME.replace(/\.[^.]+$/,'')].includes(byId('file-name')?.innerText.trim())&&byId('more-actions'));
+    if(!more)return 'not-ready';
     more.dispatchEvent(new PointerEvent('pointerdown',{bubbles:true,pointerType:'mouse',button:0,buttons:1}));
     more.dispatchEvent(new PointerEvent('pointerup',{bubbles:true,pointerType:'mouse',button:0}));
     more.click();
-    const download=await waitFor(()=>byId('download'));
+    const download=await waitFor(()=>!byId('download')?.disabled&&byId('download'));
     if(download){download.click();await sleep(400);return 'download'}
-  }finally{byId('close')?.click()}
+    return 'not-ready'
+  }finally{
+    byId('close')?.click();
+    await waitFor(()=>!byId('file-name'))
+  }
 }
 if(!target.dataset.testid?.endsWith('presentation-audio'))return;
 const btn=target.querySelector('button[aria-label*="播放"],button[aria-label^="Play" i]');
@@ -149,10 +182,18 @@ def audio_type(data):
     raise ValueError('unsupported audio')
 
 
-def fetch_item(engine, item, limit, stopped):
+DOCUMENTS = {'.pdf', '.docx', '.xlsx', '.pptx', '.csv', '.tsv', '.json', '.txt',
+             '.md', '.markdown', '.srt', '.vtt', '.zip', '.ods', '.odt', '.odp'}
+
+
+def scope(script,keys):
+    return script.replace('/*turn*/null',json.dumps(keys),1)
+
+
+def fetch_item(engine, item, limit, stopped, keys=None):
     if item['kind']=='space':
         try:
-            result=engine.page.js(SPACE.replace('TITLE',json.dumps(item['name'])),await_promise=True,timeout=15)
+            result=engine.page.js(scope(SPACE.replace('TITLE',json.dumps(item['name'])),keys),await_promise=True,timeout=15)
             if not isinstance(result,dict) or not (result.get('cover') or result.get('path')):
                 raise ValueError('space unavailable')
             clip=result.pop('clip',None)
@@ -170,33 +211,47 @@ def fetch_item(engine, item, limit, stopped):
             engine.page.js("""document.querySelector('[data-testid="hatch-space-stage-close"]')?.click()""")
     script = OPEN.replace('INDEX',str(int(item['index']))).replace('LIMIT',str(limit))
     script = script.replace('CARDTYPE',json.dumps('presentation-audio' if item['kind']=='audio' else 'presentation-file'))
-    script = script.replace('FILENAME',json.dumps(item.get('name','')))
+    script = scope(script.replace('FILENAME',json.dumps(item.get('name',''))),keys)
     if item['kind']=='audio':
         data = engine.page.js(script, await_promise=True, timeout=12)
         if not isinstance(data,str) or len(data)>limit*4//3+4:
             raise ValueError('audio unavailable')
         ext, mime = audio_type(base64.b64decode(data[:64],validate=True))
         return dict(kind='audio',name='Muse 语音.'+ext,mime=mime,data=data)
+    name=item['name']
+    ext=Path(name).suffix.lower()
+    if ext not in DOCUMENTS or re.search(r'[\\/:*?"<>|\x00-\x1f]',name):
+        raise ValueError('unsupported document')
+    stem=re.escape(Path(name).stem)
     folder = Path(engine.download_dir)
     before = set(folder.iterdir())
-    if engine.page.js(script, await_promise=True, timeout=12)!='download':
+    state=engine.page.js(script,await_promise=True,timeout=16)
+    if state=='not-ready' and not stopped():
+        # Retry opening only when the editor never offered a download.
+        # Never replay a click after an ambiguous download or an exception.
+        state=engine.page.js(script,await_promise=True,timeout=16)
+    if state!='download':
         raise ValueError('editor unavailable')
     for _ in range(60):
         if stopped():
             break
         for f in set(folder.iterdir())-before:
-            if f.suffix.lower() not in {'.md','.markdown'} or f.is_symlink() or not f.is_file():
+            if (f.suffix.lower()!=ext or not re.fullmatch(stem+r'(?: \(\d+\))?',f.stem,re.I)
+                    or f.is_symlink() or not f.is_file()):
                 continue
+            cap=min(limit,1024*1024) if item['kind']=='markdown' else limit
             with f.open('rb') as src:
-                data=src.read(min(limit,1024*1024)+1)
-            if not data or len(data)>min(limit,1024*1024):
-                raise ValueError('invalid document size')
-            return dict(kind='markdown',name=f.name,text=data.decode('utf-8-sig'))
+                data=src.read(cap+1)
+            if not data or len(data)>cap or (ext=='.pdf' and not data.startswith(b'%PDF-')):
+                raise ValueError('invalid document')
+            if item['kind']=='markdown':
+                return dict(kind='markdown',name=name,text=data.decode('utf-8-sig'))
+            return dict(kind='document',name=name,data=base64.b64encode(data).decode('ascii'))
         time.sleep(.1)
     raise ValueError('download timeout')
 
 
-def collect(engine, stop_event, prompt=''):
+def collect(engine, stop_event, prompt='', keys=None):
     def stopped():
         return stop_event is not None and stop_event.is_set()
     if stopped() or not engine.page:
@@ -205,11 +260,22 @@ def collect(engine, stop_event, prompt=''):
         # Attachment cards may mount after the final text and Stop disappear.
         want_file=any(k in prompt[-650:].lower() for k in ('附件','文件','.md','markdown','语音','音频','audio','voice','空间','space','按钮','选项'))
         deadline=time.monotonic()+(4 if want_file else 1)
+        script=scope(INSPECT,keys)
+        hard_limit=deadline+2
+        prior=None
+        stable_at=0
         while True:
-            items=engine.page.js(INSPECT,timeout=4)
+            items=engine.page.js(script,timeout=4)
             if stopped() or not isinstance(items,list):
                 return []
-            if time.monotonic()>=deadline or any(i.get('kind') in ('audio','markdown','choices','space') for i in items):
+            now=time.monotonic()
+            cards=[i for i in items if isinstance(i,dict) and i.get('kind') in ('audio','markdown','document','space')]
+            if cards and cards!=prior:
+                prior=cards
+                stable_at=now+.85
+                deadline=max(deadline,min(now+1,hard_limit))
+            if now>=deadline or (cards and now>=stable_at) or (not cards and any(
+                    isinstance(i,dict) and i.get('kind')=='choices' for i in items)):
                 break
             time.sleep(.18)
     except Exception:
@@ -217,31 +283,28 @@ def collect(engine, stop_event, prompt=''):
     result=[]
     limit=20*1024*1024
     count=0
-    indices={'audio':0,'markdown':0,'space':0}
+    indices={'audio':0,'space':0}
     for item in items if isinstance(items,list) else []:
         if stopped():
             return []
         if not isinstance(item,dict):
             continue
         kind=item.get('kind')
-        if kind in ('choices','format'):
+        if kind in ('choices','format','notice'):
             result.append(item)
-        elif kind in indices:
+        elif kind in indices or kind in ('markdown','document'):
             count+=1
-            if count==1:
-                time.sleep(1)
-                if stopped():
-                    return []
-            item['index']=indices[kind]
-            indices[kind]+=1
+            if kind in indices:
+                item['index']=indices[kind]
+                indices[kind]+=1
             try:
                 if count>6 or limit<=0:
                     raise ValueError('turn limit')
-                part=fetch_item(engine,item,limit,stopped)
+                part=fetch_item(engine,item,limit,stopped,keys)
                 limit-=sum(len(part.get(k,''))*3//4 for k in ('data','cover','icon','preview'))+len(part.get('text','').encode())
                 result.append(part)
             except Exception:
-                label={'audio':'语音','markdown':'Markdown 文件','space':'空间'}[kind]
+                label=item.get('name') or {'audio':'语音','space':'空间'}.get(kind,'文件')
                 result.append(dict(kind='notice',text=label+'未能取回，请在 Muse 查看原件。'))
     return result
 
@@ -250,67 +313,126 @@ def collect(engine, stop_event, prompt=''):
 # prompt before opening details, never import a neighbouring account's history.
 STATUS = r"""((prompt,started,open,title,seen,canOpen)=>{
  const surface=document.querySelector('[data-testid=hatch-status-panel-sliding-surface]');
- const avatar=surface?.querySelector('[class*="group/status-avatar"]')||document.querySelector('[class*="group/status-avatar"]');
- const lines=(avatar?.innerText||'').split('\n').map(s=>s.trim()).filter(Boolean);
- let status=lines.at(-1)||'';
- if(/^(Muse|已连接|Connected|Connecting|连接中)$/i.test(status)||status.length>42)status='';
+ const visible=n=>n.getClientRects().length&&getComputedStyle(n).visibility!=='hidden'&&
+   !n.closest('[hidden],[aria-hidden=true],aside nav,[role=dialog],.hatch-chat-groupable-bubble');
+ const selector='[class*="group/status-avatar"],[data-testid="hatch-status-avatar"]';
+ const avatars=[...document.querySelectorAll(selector)].filter(visible);
+ // Prefer the visible avatar, never a hidden copy in the sliding panel.
+ let status='';
+ for(const avatar of avatars){
+   const lines=(avatar.innerText||'').split('\n').map(s=>s.trim()).filter(Boolean);
+   const line=lines.at(-1)||'';
+   if(line&&line.length<=100&&!/^(Muse|已连接|Connected|Connecting|连接中|编辑|Edit)$/i.test(line)){
+     status=line;
+     break
+   }
+ }
  const out={status};
- const dialog=document.querySelector('[role=dialog],dialog[open]');
+ const dialog=[...document.querySelectorAll('[role=dialog],dialog[open]')].find(el=>el.getClientRects().length);
  if(open){
-   if(!dialog)return out;
+   if(!dialog)return {...out,_closed:true};
    const compact=s=>s.replace(/\s+/g,'');
-   if(!title||!compact(dialog.innerText).includes(compact(title)))return out;
+   const taskHeading=dialog.querySelector('h1,[data-testid="task-title"]')||[...dialog.querySelectorAll('h2')].find(h=>/^(进行中|已完成|未完成|In progress|Completed|Failed)\s/i.test(h.innerText));
+   if(!title||!compact(taskHeading?.innerText||dialog.innerText).includes(compact(title)))return out;
    const buttons=[...dialog.querySelectorAll('button.items-start')].filter(b=>b.innerText.trim()&&b.getClientRects().length);
    if(!buttons.length)return out;
+   const state=dialog.innerText.split('\n').slice(0,1).map(s=>s.trim()).find(s=>/^(已完成|未完成|进行中|已取消|失败|Completed|Failed|In progress|Cancelled)$/i.test(s));
+   if(state)out.task_state=state;
    const steps=[],rows=[];
-   for(const b of buttons.slice(0,65)){
-     const label=b.innerText.trim().slice(0,340);
-     if(!label)continue;
-     const group=b.parentElement?.previousElementSibling?.innerText?.trim()||'';
-     if(/^(子智能体|Subagent)\s*\d+$/i.test(group)&&steps.at(-1)!==group)steps.push(group);
-     rows.push({b,label,index:steps.length});
-     steps.push(label)
-   }
-   out.steps=steps;
-   // Read only the visible right pane of this matched task. Never click
-   // links, tool controls, or buttons in the content pane.
-   const first=rows[0].b,rect=first.getBoundingClientRect();
+   const first=buttons[0],rect=first.getBoundingClientRect();
    let pane;
    for(let n=first.parentElement;n&&n!==dialog;n=n.parentElement){
      pane=[...n.children].find(el=>{
        const box=el.getBoundingClientRect();
-       return box.left>=rect.right-1&&box.width>100&&el.innerText?.trim()
+       return box.left>=rect.right-1&&box.width>100&&(el.innerText?.trim()||el.querySelector('img,video,audio'))
      });
      if(pane)break
    }
-   if(pane){
-     const lines=pane.innerText.trim().split('\n'),heading=lines.shift().trim();
-     const candidates=rows.filter(({label})=>compact(label)===compact(heading));
-     const selected=candidates.length===1?candidates[0]:candidates.find(({b})=>
-       b.matches('[aria-selected=true],[aria-pressed=true],[data-state=active]')||b.dataset.mvSelected===String(started));
-     let body=lines.join('\n').trim().slice(0,8000);
-     if(selected&&body){
-       const {index,label}=selected;
-       // Preserve visible inline formatting without copying markup or links.
-       let cursor=0;
-       for(const el of [...pane.querySelectorAll('code,strong')].slice(0,80)){
-         if(!el.getClientRects().length||el.closest('h1,h2,h3,h4,pre'))continue;
-         const text=el.innerText.trim();
-         if(!text||/[\x60\n]/.test(text))continue;
-         const pos=body.indexOf(text,cursor);
-         if(pos<0)continue;
-         const mark=el.tagName==='CODE'?'\x60':'**';
-         body=body.slice(0,pos)+mark+text+mark+body.slice(pos+text.length);
-         cursor=pos+text.length+mark.length*2
-       }
-       out.detail={index,label,body};seen[index]=label
+   const clean=s=>s.replace(/[\u2066-\u2069\u200e\u200f]/g,'').trim();
+   const key=s=>compact(clean(s)).replace(/^(?:(?:正在运行|已完成|Running|Completed)[：:])+/gi,'');
+   let lastGroup;
+   for(const b of buttons.slice(0,240)){
+     if(pane?.contains(b))continue;
+     const label=clean(b.innerText).slice(0,540);
+     if(!label)continue;
+     let group='';
+     for(let n=b.parentElement;n&&n!==dialog&&n.getBoundingClientRect().width<=rect.width+50;n=n.parentElement){
+       const prev=n.previousElementSibling;
+       const heading=prev&&!prev.querySelector('button')?clean(prev.innerText||''):'';
+       if(/^(子智能体|Subagent)\s*\d+$/i.test(heading)){group=heading;break}
      }
-     const next=rows.find(({b,label,index})=>b.getBoundingClientRect().left<pane.getBoundingClientRect().left&&
-        !b.disabled&&!b.querySelector('a,input')&&!/^(已开始|已完成|正在生成…|Started|Completed|Generating\.*)$/i.test(label)&&
-        seen[index]!==label&&b.dataset.mvTried!==started+label);
+     if(group&&group!==lastGroup){steps.push(group);lastGroup=group}
+     rows.push({b,label,index:steps.length});
+     steps.push(label)
+   }
+   out.steps=steps;
+   if(pane){
+     const heading=clean(pane.innerText.split('\n').find(s=>s.trim())||'');
+     const marked=rows.find(({b})=>b.matches('[aria-selected=true],[aria-pressed=true],[data-state=active],[aria-current=step]')||
+       b.classList.contains('dark:bg-bg-primary')||b.classList.contains('bg-[var(--ai-gray-150)]'));
+     const summary=/^(摘要|Summary)$/i.test(heading);
+     const matches=rows.filter(({label})=>summary?/^(已完成|未完成|Completed|Done|Failed)$/i.test(label):key(label)===key(heading));
+     const selected=matches.includes(marked)?marked:matches.length===1?matches[0]:
+       matches.find(({b})=>b.dataset.mvSelected===String(started))||(!summary&&!matches.length?marked:null);
+     if(selected){
+       const {index,label}=selected;
+       // Serialize visible semantics only. Never insert source HTML, link targets
+       // or event handlers into the workbench.
+       const render=n=>{
+         if(n.nodeType===3)return n.data.replace(/\s+/g,' ');
+         if(n.nodeType!==1||n.matches('script,style,button,svg,img,video,audio,[hidden],[aria-hidden=true]')||
+            getComputedStyle(n).display==='none'||getComputedStyle(n).visibility==='hidden')return '';
+         if(n.tagName==='BR')return '\n';
+         if(n.tagName==='PRE'){
+           const code=n.querySelector('code')||n;
+           const lang=code.className.match?.(/language-([\w.+-]+)/)?.[1]||n.dataset.language||'';
+           return '\n\x60\x60\x60'+lang+'\n'+code.innerText.trimEnd()+'\n\x60\x60\x60\n'
+         }
+         if(n.tagName==='CODE')return '\x60'+n.innerText.trim()+'\x60';
+         if(n.matches('b,strong'))return '**'+n.innerText.trim()+'**';
+         const content=[...n.childNodes].map(render).join('');
+         if(!content.trim())return content;
+         if(n.tagName==='LI')return '\n'+(n.parentElement.tagName==='OL'?(1+[...n.parentElement.children].indexOf(n))+'. ':'- ')+content.trim()+'\n';
+         if(n.matches('p,h1,h2,h3,h4,h5,div,section,article,ul,ol,blockquote'))return '\n'+content.trim()+'\n';
+         return content
+       };
+       let body=render(pane).trim();
+       const line=body.split('\n')[0];
+       if(heading&&compact(line.replace(/\*\*|\x60/g,''))===compact(heading))body=body.slice(line.length).trim();
+       const media=[];
+       for(const el of pane.querySelectorAll('img,video,audio')){
+         if(!el.getClientRects().length||getComputedStyle(el).visibility==='hidden'||el.closest('[aria-hidden=true],[hidden]'))continue;
+         const src=el.currentSrc||el.src||el.querySelector('source')?.src;
+         if(!src||src.length>2_000_000||media.some(a=>a.src===src))continue;
+         const kind=el.tagName==='IMG'?'image':el.tagName.toLowerCase();
+         if(kind==='image'&&el.naturalWidth&&el.naturalWidth<60&&el.naturalHeight<60)continue;
+         const box=el.closest('button,[role=button]');
+         const poster=kind==='image'&&!!box&&!!(box.querySelector('svg,[data-testid*=play]')||/播放|play/i.test(box.ariaLabel||''))&&
+           /视频|video|\.(mp4|mov|webm)\b/i.test(label+' '+body);
+         media.push({kind,src,poster,name:(el.alt||'').slice(0,160)});
+         if(media.length>=24)break
+       }
+       if(body||media.length||summary){
+         out.detail={index,label,body:body.slice(0,32000)};
+         if(heading&&heading!==label&&heading.length<=540)out.detail.heading=heading;
+         if(media.length)out.detail._media=media;
+         // Let lazy media mount, but never wait indefinitely for a missing asset.
+         const hold=started+'-'+index+'-'+label+'-'+Number(media.length>0);
+         if(selected.b.dataset.mvHeld!==hold&&(media.length||seen[index]!==label&&
+            (summary||/关键帧|\.(jpg|png|wav|mp4)\b/.test(label)))){
+           selected.b.dataset.mvHeld=hold;out._pending=true;return out
+         }
+         seen[index]=label
+       }
+     }
+     const priority=s=>/失败|未通过|被拒|拦截|error|fail|reject|blocked/i.test(s)?-1:/^(已完成|摘要|Done|Completed|Summary)$/i.test(s)?0:/\.(jpg|png|mp4|wav)\b|生成.*视频|关键帧|转录/i.test(s)?1:2;
+     const next=rows.filter(({b,label,index})=>b.getBoundingClientRect().left<pane.getBoundingClientRect().left&&
+        !b.disabled&&!b.querySelector('a,input')&&!/^(已开始|正在生成[…\.]*|Started|Generating\.*)$/i.test(label)&&
+        seen[index]!==label&&b.dataset.mvTried!==started+label).sort((a,b)=>priority(a.label)-priority(b.label))[0];
      if(next){
        for(const {b} of rows)delete b.dataset.mvSelected;
        next.b.dataset.mvSelected=String(started);next.b.dataset.mvTried=started+next.label;
+       out._pending=true;
        next.b.click()
      }
    }
@@ -333,13 +455,198 @@ STATUS = r"""((prompt,started,open,title,seen,canOpen)=>{
       const token=body.slice(i,i+3);
       if(queries.some(q=>q.includes(token))&&!/^(文件附|生成一|可下载|ark|mar|dow|own|kdo|rkd|文档文|的文件|的语音)$/.test(token)){match=true;break}
     }
-    if(!match)continue;
+    if(!match||canOpen==='resume'&&parts[0].slice(0,120)!==title)continue;
     out.title=parts[0].slice(0,120);out.description=parts.slice(1,-1).join(' ').slice(0,220);
     b.click();out.open=true;
     break
  }
  return out
 })"""
+
+
+# Limit final reply images to the same ordered user messages as the video.
+# Ignore uploaded references, sidebar thumbnails and the active media viewer.
+IMAGE_SELECTOR = '[data-testid^="hatch-chat-attachment-presentation-image"] img,img[data-testid^="hatch-chat-attachment-presentation-image"]'
+REPLY_IMAGES = r"""(keys=>{
+ const users=__USERS__(keys);
+ if(!users?.length)return [];
+ const images=document.querySelectorAll(__REPLY_IMAGES__);
+ const outside='aside,nav,form,[hidden],[role=dialog],dialog,[aria-hidden=true],[data-testid^=hatch-status-panel]';
+ const owned='[data-message-author-role=user],[class*=chat-user-bubble],[class*=hatch-user-bubble-bg]';
+ const out=[];
+ // One presentation can contain a whole gallery, or a single picture.
+ for(const img of images){
+   if(!(users[0].compareDocumentPosition(img)&4)||users.some(u=>u.contains(img))||img.closest(outside)||img.closest(owned)||
+       img.closest('[class~="group/msg"]')?.querySelector(owned))continue;
+   const src=img?.currentSrc||img?.src;
+   if(!src||!img.getClientRects().length||src.length>2000000||out.some(a=>a.src===src)||
+       (img.naturalWidth&&img.naturalWidth<60&&img.naturalHeight<60))continue;
+   out.push({kind:'image',src,name:(img.alt||'').slice(0,160)});
+   if(out.length===24)break
+ }
+ return out
+})""".replace('__USERS__',TURN_USERS).replace('__REPLY_IMAGES__',json.dumps(IMAGE_SELECTOR))
+
+
+# Read only sources already mounted by the matched task. Limit reads in the
+# browser as well as Python. Never return a signed URL or source HTML to a client.
+TASK_BYTES = r"""(async(items,limit,reply)=>{
+ const mounted=reply?__REPLY_IMAGES__:
+   '[role=dialog] :is(img,video,audio),dialog[open] :is(img,video,audio)';
+ const result=[],controller=new AbortController(),timer=setTimeout(()=>controller.abort(),1800);
+ try{
+   for(const [id,src] of items){
+     try{
+       const u=new URL(src,location.href);
+       if(!(u.protocol==='blob:'&&u.origin===location.origin||u.protocol==='data:'||
+         u.protocol==='https:'&&u.origin===location.origin))continue;
+       if(![...document.querySelectorAll(mounted)]
+            .some(el=>(el.currentSrc||el.src||el.querySelector('source')?.src)===src))continue;
+       const res=await fetch(src,{signal:controller.signal,redirect:'error'});
+       if(!res.ok||Number(res.headers.get('content-length'))>limit)continue;
+       const reader=res.body.getReader(),parts=[];
+       let size=0;
+       while(true){
+         const {value,done}=await reader.read();
+         if(done)break;
+         size+=value.length;
+         if(size>limit){await reader.cancel();break}
+         parts.push(value)
+       }
+       if(!size||size>limit)continue;
+       const encoded=await new Promise((ok,no)=>{
+         const f=new FileReader();f.onload=()=>ok(f.result.split(',')[1]);f.onerror=no;
+         f.readAsDataURL(new Blob(parts))
+       });
+       result.push([id,encoded]);limit-=size
+     }catch{}
+   }
+ }finally{clearTimeout(timer)}
+ return result
+})""".replace('__REPLY_IMAGES__',json.dumps(IMAGE_SELECTOR))
+
+
+def task_extension(data,kind):
+    if kind=='image':
+        if data.startswith(b'\x89PNG\r\n\x1a\n'):return 'png'
+        if data.startswith(b'\xff\xd8\xff'):return 'jpg'
+        if data.startswith((b'GIF87a',b'GIF89a')):return 'gif'
+        if data[:4]==b'RIFF' and data[8:12]==b'WEBP':return 'webp'
+        if data[4:12] in (b'ftypavif',b'ftypavis'):return 'avif'
+    if kind=='audio':
+        return audio_type(data)[0]
+    if kind=='video':
+        if data[4:8]==b'ftyp':return 'mp4'
+        if data.startswith(b'\x1aE\xdf\xa3'):return 'webm'
+    raise ValueError('unknown task media')
+
+
+class TaskMedia:
+    """Per-turn deduplication; keep payload bytes out of SSE and task JSON."""
+    _prune_lock=threading.Lock()
+    _next_prune={}
+
+    def __init__(self):
+        self.sources={}
+        self.attempts={}
+        self.files={}
+        self.remaining=72*1024*1024
+
+    def from_reply(self,engine,keys):
+        if not keys or not keys[0]:return []
+        try:
+            items=engine.page.js(REPLY_IMAGES+'('+json.dumps(keys)+')',timeout=2)
+            if isinstance(items,list) and items:
+                return self.read(engine,items,reply=True)
+        except Exception:
+            pass
+        return []
+
+    def read(self,engine,items,reply=False):
+        import hashlib
+        import secrets
+        pending=[]
+        requested=set()
+        for i,item in enumerate(items):
+            src=item['src']
+            if len(src)>2_000_000:continue
+            key=(item['kind'],hashlib.sha256(src.encode()).digest())
+            if (key not in requested and not self.sources.get(key) and self.attempts.get(key,0)<2
+                    and (key in self.sources or len(self.sources)<96)):
+                requested.add(key)
+                pending.append((i,src))
+                self.attempts[key]=self.attempts.get(key,0)+1
+                self.sources[key]=None
+        if pending and self.remaining:
+            try:
+                limit=min(24*1024*1024,self.remaining)
+                batch=engine.page.js(TASK_BYTES+'(...'+json.dumps([pending,limit,reply])+')',
+                                     await_promise=True,timeout=3)
+                for i,encoded in batch or []:
+                    if not isinstance(i,int) or not 0<=i<len(items) or len(encoded)>limit*4//3+4:continue
+                    item=items[i]
+                    kind=item['kind']
+                    try:
+                        data=base64.b64decode(encoded,validate=True)
+                        if not data or len(data)>limit:continue
+                        ext=task_extension(data,kind)
+                        digest=(kind,hashlib.sha256(data).digest())
+                        if digest not in self.files:
+                            folder=Path(engine.cfg.media_dir)/'task-previews'
+                            folder.mkdir(exist_ok=True)
+                            if folder.is_symlink() or getattr(folder,'is_junction',lambda:False)():continue
+                            if not self.files:
+                                self.prune(folder,getattr(engine.cfg,'media_retention_days',0))
+                            name=secrets.token_hex(20)+'.'+ext
+                            path=folder/name
+                            try:
+                                with path.open('xb') as f:
+                                    if f.write(data)!=len(data):raise OSError('incomplete preview write')
+                            except FileExistsError:
+                                continue
+                            except OSError:
+                                path.unlink(missing_ok=True)
+                                continue
+                            self.files[digest]=dict(url='/studio-task-media/'+name,kind=kind,bytes=len(data))
+                            self.remaining-=len(data)
+                            limit-=len(data)
+                        self.sources[(kind,hashlib.sha256(item['src'].encode()).digest())]=self.files[digest]
+                    except (ValueError,OSError):continue
+            except Exception:
+                # A provisional thumbnail must never prevent the final file.
+                pass
+        found=[]
+        for item in items:
+            if len(item['src'])>2_000_000:continue
+            asset=self.sources.get((item['kind'],hashlib.sha256(item['src'].encode()).digest()))
+            if asset:
+                found.append(dict(asset,name=item.get('name',''),poster=bool(item.get('poster'))))
+        return found
+
+    @classmethod
+    def prune(cls,folder,days):
+        if not days or days<=0:return
+        # Reserve one sweep per directory and retention setting. Workers
+        # saving unrelated previews never wait for the directory walk.
+        key=(folder,days)
+        with cls._prune_lock:
+            now=time.monotonic()
+            if cls._next_prune.get(key,0)>now:return
+            cls._next_prune={k:v for k,v in cls._next_prune.items() if v>now}
+            cls._next_prune[key]=now+3600
+        cutoff=time.time()-days*86400
+        try:
+            for path in folder.iterdir():
+                try:
+                    if TASK_NAME.fullmatch(path.name) and path.is_file() and path.stat().st_mtime<cutoff:
+                        path.unlink()
+                except OSError:pass
+        except OSError:
+            with cls._prune_lock:
+                cls._next_prune.pop(key,None)
+
+
+TASK_NAME=re.compile(r'[a-f0-9]{40}\.(?:jpg|png|webp|gif|avif|mp4|webm|wav|ogg|m4a|mp3)')
 
 
 class Monitor:
@@ -352,25 +659,61 @@ class Monitor:
         self.open=False
         self.last={}
         self.details={}
+        self.pending=False
+        self.media=TaskMedia()
         self.history=[]
         self.revisit=0
         self.last_change=0
+
+    def finish_sample(self,stop=None):
+        # The last generation update often inserts several file steps at once.
+        # Give the matched panel a short, bounded chance to mount those panes.
+        if stop and stop.is_set():return
+        end=time.monotonic()+2.4
+        change=self.sample(final=True) or {}
+        if not self.open:return change
+        for _ in range(16):
+            if time.monotonic()>=end:break
+            if stop:
+                if stop.wait(.125):break
+            else:time.sleep(.125)
+            more=self.sample(final=True)
+            if more:change.update(more)
+            if not self.pending and not more:break
+        return change
+
+    def align(self,steps):
+        # A subagent can shift down as new main steps are inserted above it.
+        # Use section + label + occurrence, never just the prior array offset.
+        def keys(labels):
+            section=''
+            repeats={}
+            for label in labels:
+                if re.fullmatch(r'(子智能体|Subagent)\s*\d+',label,re.I):section=label
+                pair=(section,label)
+                repeats[pair]=repeats.get(pair,0)+1
+                yield pair,repeats[pair]
+        old={key:self.details[i] for i,key in enumerate(keys(self.last.get('steps',[])))
+             if i in self.details and self.details[i]['label']==key[0][1]}
+        self.details={i:dict(old[key],index=i) for i,key in enumerate(keys(steps)) if key in old}
 
     def sample(self, final=False):
         now=time.monotonic()
         if now<self.next and not final:
             return
-        self.next=now+1.15
+        self.next=now+.7
         try:
             page=self.engine.page
             if not page:
                 return
             query='\n'.join([self.prompt,*self.supplements])
             args=json.dumps([query,self.started,self.open,self.last.get('title',''),
-                             {i:v['label'] for i,v in self.details.items()},not final and now>=self.revisit])
+                             {i:v['label'] for i,v in self.details.items()},
+                             ('resume' if self.last.get('title') else False) if final else now>=self.revisit])
             info=page.js(STATUS+'(...'+args+')',timeout=3)
             if not isinstance(info,dict):
                 return
+            if info.pop('_closed',False):self.open=False
             if info.pop('open',False):
                 if self.last.get('title')!=info.get('title'):
                     if self.last.get('steps'):
@@ -381,17 +724,41 @@ class Monitor:
                         info['history']=self.history
                         info['reset']=True
                     self.details.clear()
+                    self.last.pop('task_state',None)
                     self.last.pop('steps',None)
                     self.last.pop('details',None)
                 self.open=True
                 self.last_change=now
                 self.next=now+.45
-            detail=info.pop('detail',None)
-            if detail and detail.get('body'):
-                self.details[detail['index']]=detail
+            self.pending=info.pop('_pending',False)
+            if info.get('steps') and self.last.get('steps')!=info['steps']:
+                self.align(info['steps'])
                 info['details']=list(self.details.values())
+            detail=info.pop('detail',None)
+            if detail:
+                sources=detail.pop('_media',[])
+                if sources:
+                    assets=self.media.read(self.engine,sources)
+                    if assets:detail['assets']=assets
+                index=detail['index']
+                prev=self.details.get(index)
+                if prev and prev['label']==detail['label'] and prev.get('assets') and not detail.get('assets'):
+                    detail['assets']=prev['assets']
+                if not detail.get('body') and prev:detail['body']=prev.get('body','')
+                if detail.get('body') or detail.get('assets'):
+                    # Bound repeated SSE snapshots on large, verbose tasks.
+                    used=sum(len(d.get('body','')) for i,d in self.details.items() if i!=index)
+                    # Reserve space for late tool failures on very long timelines.
+                    limit=272000 if re.search('失败|未通过|被拒|拦截|error|fail|reject|blocked',detail['label'],re.I) else 240000
+                    detail['body']=detail.get('body','')[:max(0,limit-used)]
+                    self.details[index]=detail
+                    info['details']=list(self.details.values())
             reset=info.pop('reset',False)
-            fresh={k:v for k,v in info.items() if v and self.last.get(k)!=v}
+            fresh={k:v for k,v in info.items() if (v or k=='details') and self.last.get(k)!=v}
+            # An idle avatar clears the previous action even while the media
+            # worker is still waiting for a playable file.
+            if 'status' in info and not info['status'] and self.last.get('status'):
+                fresh['status']=''
             if reset:
                 fresh.update(steps=[],details=[],description=info.get('description',''))
             self.last.update(fresh)
