@@ -98,7 +98,7 @@ function toast(message){
 }
 (()=>{
  const el=id=>$('mv'+id), node=(tag,cls,txt)=>{let n=document.createElement(tag);if(cls)n.className=cls;if(txt)n.textContent=txt;return n};
- const paths={video:'M3 5h13v14H3z M16 10l6-4v12l-6-4',image:'M3 3h18v18H3z M3 17l6-6 6 6 3-3 3 3 M15 7h1v1h-1z',upload:'M12 16V3m-6 6 6-6 6 6M3 15v6h18v-6',down:'M12 3v13m-6-6 6 6 6-6M3 15v6h18v-6',library:'M3 4v16M8 4v16M13 4v16m3-15 5 14',bulb:'M9 17h6c0-5 4-4 4-9a7 7 0 0 0-14 0c0 5 4 4 4 9M10 21h4',spark:'M10 3Q10 12 1 13Q10 14 10 23Q11 14 20 13Q11 12 10 3M19 1v7m-3.5-3.5h7',arrow:'M4 12h16m-7-7 7 7-7 7',left:'M15 5l-7 7 7 7',right:'M9 5l7 7-7 7',full:'M3 9V3h6m6 0h6v6m0 6v6h-6M9 21H3v-6',plus:'M4 12h16M12 4v16',history:'M3 4v6h6M3 10a9 9 0 1 1 1 7M12 7v6l4 2',audio:'M9 18V5l11-2v13M9 18a3 3 0 1 1-3-3h3m11 1a3 3 0 1 1-3-3h3',document:'M5 2h10l5 5v15H5z M9 12h7M9 16h5',close:'M6 6l12 12M6 18L18 6'};
+ const paths={latest:'M4 6l6 6-6 6M11 6l6 6-6 6M21 5v14',video:'M3 5h13v14H3z M16 10l6-4v12l-6-4',image:'M3 3h18v18H3z M3 17l6-6 6 6 3-3 3 3 M15 7h1v1h-1z',upload:'M12 16V3m-6 6 6-6 6 6M3 15v6h18v-6',down:'M12 3v13m-6-6 6 6 6-6M3 15v6h18v-6',library:'M3 4v16M8 4v16M13 4v16m3-15 5 14',bulb:'M9 17h6c0-5 4-4 4-9a7 7 0 0 0-14 0c0 5 4 4 4 9M10 21h4',spark:'M10 3Q10 12 1 13Q10 14 10 23Q11 14 20 13Q11 12 10 3M19 1v7m-3.5-3.5h7',arrow:'M4 12h16m-7-7 7 7-7 7',left:'M15 5l-7 7 7 7',right:'M9 5l7 7-7 7',full:'M3 9V3h6m6 0h6v6m0 6v6h-6M9 21H3v-6',plus:'M4 12h16M12 4v16',history:'M3 4v6h6M3 10a9 9 0 1 1 1 7M12 7v6l4 2',audio:'M9 18V5l11-2v13M9 18a3 3 0 1 1-3-3h3m11 1a3 3 0 1 1-3-3h3',document:'M5 2h10l5 5v15H5z M9 12h7M9 16h5',close:'M6 6l12 12M6 18L18 6'};
  function icon(k){const i=node('i');i.innerHTML='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="'+paths[k]+'"/></svg>';return i}
  document.querySelectorAll('[data-ic]').forEach(i=>i.replaceWith(icon(i.dataset.ic)));
  function button(label,ic,cb,cls){let b=node('button',cls);b.title=label;b.setAttribute('aria-label',label);b.append(ic?icon(ic):label);b.onclick=cb;return b}
@@ -535,13 +535,54 @@ function toast(message){
    if(!u.pathname.startsWith('/v1/media/'))throw Error('未找到本地媒体文件');
    return endpoint+u.pathname+u.search
  };
+ // The library is newest first. Display the position in chronological order.
+ let works=[],previewRevision=0;
+ function updateBrowse(){
+   const index=works.findIndex(a=>a.name===selected?.name);
+   el('Prev').disabled=index<0||index===works.length-1;
+   el('Next').disabled=index<=0;
+   const position=el('Position');
+   position.hidden=index<0;
+   if(index>=0){
+     position.firstElementChild.textContent=works.length-index;
+     position.lastElementChild.textContent=works.length;
+     position.title='第 '+(works.length-index)+' 条，共 '+works.length+' 条作品'
+   }
+ }
+ function stepPreview(offset){
+   const index=works.findIndex(a=>a.name===selected?.name);
+   if(!busy&&index>=0&&works[index+offset]){
+     const focused=document.activeElement;
+     display(works[index+offset]);
+     if(el('Browse').contains(focused)&&focused.disabled)el(offset>0?'Next':'Prev').focus({preventScroll:true})
+   }
+ }
+ el('Prev').onclick=()=>stepPreview(1);
+ el('Next').onclick=()=>stepPreview(-1);
+ el('Browse').onkeydown=e=>{
+   if(e.altKey||e.ctrlKey||e.metaKey||e.shiftKey)return;
+   if(e.key==='ArrowLeft'||e.key==='ArrowRight'){
+     e.preventDefault();stepPreview(e.key==='ArrowLeft'?1:-1)
+   }
+ };
+ el('Latest').onclick=async()=>{
+   const latest=el('Latest');
+   if(busy||latest.getAttribute('aria-busy')==='true')return;
+   latest.setAttribute('aria-busy','true');
+   try{await recent(null,true)}finally{latest.removeAttribute('aria-busy')}
+ };
  function display(a,onError){
+   previewRevision++;
+   el('View').querySelector('video')?.pause();
    selected=a;show('Art',false);show('Caption',false);show('View',true);show('Actions',!busy);
    const element=player(a);
    if(onError)element.onerror=()=>{if(selected===a&&element.parentNode===el('View'))onError()};
-   el('View').replaceChildren(element);el('Info').textContent=a.name||'生成结果';el('Info').title=a.name;
+   el('View').replaceChildren(element);
+   const name=a.name||'生成结果',suffix=name.match(/\.[a-z0-9]{1,6}$/i)?.[0]||'';
+   el('Info').replaceChildren(node('span','',name.slice(0,name.length-suffix.length)),suffix);
+   el('Info').title=name;
    el('Title').textContent=a.kind==='video'?'视频预览':'图片预览';
-   el('Save').href=a.url;
+   el('Save').href=a.url;updateBrowse();
  }
  async function fetchBlob(a){
   if(a.bytes>40*MiB)throw Error('文件超过单个参考素材 40 MiB 上限');
@@ -584,7 +625,9 @@ function toast(message){
  async function media(){
    const {media:items}=await api('/admin/media',{cache:'no-store',signal:AbortSignal.timeout(15000)});
    if(!Array.isArray(items))throw Error('无法读取作品列表。');
-   return items.filter(a=>['image','video'].includes(a.kind)).map(a=>{
+   return items.filter(a=>a.kind==='video'||(a.kind==='image'&&
+     !/\.(?:mp3|m4a|wav|aac|flac|opus|ogg|pdf|txt|md|json|srt|vtt|zip)$/i.test(a.name)))
+     .sort((a,b)=>b.mtime-a.mtime).map(a=>{
      const fallback='/v1/media/'+encodeURIComponent(a.name);
      let url=safeURL(fallback),thumbnail_url;
      try{if(a.url)url=safeURL(a.url)}catch{}
@@ -593,11 +636,12 @@ function toast(message){
    })
  }
  function restorePreview(list){
-   const videos=list.filter(a=>a.kind==='video'&&a.bytes!==0&&!a.name.startsWith('.'))
-     .sort((a,b)=>b.mtime-a.mtime);
+   const candidates=[...list.filter(a=>a.kind==='video'),...list.filter(a=>a.kind==='image')];
    let index=0;
    function next(){
-     if(index<videos.length)return display(videos[index++],next);
+     if(index<candidates.length)return display(candidates[index++],next);
+     previewRevision++;
+     el('View').querySelector('video')?.pause();
      selected=null;
      el('View').replaceChildren();
      show('View',false);show('Actions',false);show('Art',true);show('Caption',true);
@@ -608,20 +652,42 @@ function toast(message){
    next()
  }
  let recentRequest=0;
- async function recent(delivered=null){
-   const request=++recentRequest,prior=selected;
+ function setWorks(list){
+   works=list;
+   el('Recent').replaceChildren(...(list.length?list.slice(0,4).map(a=>tile(a)):[node('small','mvempty','生成的图片和视频会出现在这里')]));
+   updateBrowse()
+ }
+ async function recent(delivered=null,jump=false){
+   const request=++recentRequest,revision=previewRevision;
    try{
-    const list=await media();
-    if(request!==recentRequest)return;
-    el('Recent').replaceChildren(...(list.length?list.slice(0,4).map(a=>tile(a)):[node('small','mvempty','生成的图片和视频会出现在这里')]));
-    // Never interrupt a manual selection or a result that arrived during this request.
-    if(selected===prior&&(!prior||(prior!==delivered&&!list.some(a=>a.name===prior.name))))restorePreview(list)
-   }catch(e){if(request===recentRequest)el('Recent').replaceChildren(node('small','mvempty',e.message))}
+     const list=await media();
+     if(request!==recentRequest)return;
+     setWorks(list);
+     // Do not let a late refresh steal focus from a newer selection or delivery.
+     if(previewRevision!==revision)return;
+     const found=selected&&list.some(a=>a.name===selected.name);
+     if(jump&&list.length){
+       if(selected?.name!==list[0].name||!el('View').querySelector('img,video'))display(list[0]);
+       else toast('已是最新作品');
+     }else if(selected&&selected===delivered&&!found){
+       // A completed task may precede the library index by one refresh.
+       works=[selected,...list];updateBrowse()
+     }else if(!found)restorePreview(list)
+   }catch(e){
+     if(request!==recentRequest)return;
+     if(jump)toast('刷新作品失败，请稍后重试');
+     else if(!works.length)el('Recent').replaceChildren(node('small','mvempty',e.message))
+   }
  }
  async function library(picking){
    const current=open(picking?'选取参考素材':'全部作品',node('small','','读取中…'),'gallery');
-   try{const list=await media();if(current())el('Body').replaceChildren(...(list.length?list.map(a=>tile(a,picking)):[node('small','mvempty','媒体库为空')]))}
-   catch(e){if(current())el('Body').textContent=e.message}
+   const request=recentRequest;
+   try{
+     const list=await media();
+     if(!current())return;
+     if(!picking&&request===recentRequest){recentRequest++;setWorks(list)}
+     el('Body').replaceChildren(...(list.length?list.map(a=>tile(a,picking)):[node('small','mvempty','媒体库为空')]))
+   }catch(e){if(current())el('Body').textContent=e.message}
  }
  el('Library').onclick=()=>library(true);el('All').onclick=el('Media').onclick=()=>library(false);
  function result(task,k){

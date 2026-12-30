@@ -82,6 +82,12 @@
         <div id="mvBusy" role="status" hidden><span class="spin"></span><b></b><div id="mvSteps" aria-hidden="true"><span>准备</span><span>送达</span><span>生成</span><span>取回</span></div><small></small><div id="mvDetail"></div></div>
       </div>
       <div class="mvline mvtransport"><small id="mvInfo"></small>
+        <div id="mvBrowse" role="group" aria-label="切换预览作品">
+          <button type="button" id="mvPrev" aria-label="上一条作品" title="上一条作品" disabled><i data-ic="left"></i></button>
+          <span id="mvPosition" role="status" aria-atomic="true"><b></b><span aria-hidden="true">/</span><span></span></span>
+          <button type="button" id="mvNext" aria-label="下一条作品" title="下一条作品" disabled><i data-ic="right"></i></button>
+          <button type="button" id="mvLatest" aria-label="跳转到最新作品" title="跳转到最新作品"><i data-ic="latest"></i>最新</button>
+        </div>
         <div id="mvActions" hidden>
           <button id="mvFull" title="放大预览" aria-label="放大预览"><i data-ic="full"></i></button>
           <button id="mvReuse"><i data-ic="plus"></i>用作参考</button>
