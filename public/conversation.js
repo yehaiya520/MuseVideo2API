@@ -1110,27 +1110,85 @@
    if(moods.length)r.moods=moods;
    else delete r.moods;
    drawMoods(r);
+   liveViews.get(r)?.();
    const reply=document.getElementById('turn-'+r.time+'-0')?.querySelector('.mc-body');
    if(reply?.querySelector('.mc-follow'))drawMoods(r,reply,true);
    return true
  }
- // Only move sends with a verified transport ID and preceding reply.
- // Rejected, unsent and unrelated sends remain next to the original request.
- function inlineSends(r){
-   const result=new Map();
-   if(!r.followups?.length||!Array.isArray(r.layout?.order)||r.inboxStatus||
-      !Array.isArray(r.bubbles)||r.layout.styles?.length!==r.bubbles.length||
-      r.bubbles.join('\n\n')!==answerText(r)||deliveryEnded(r))return result;
+ // A local cursor is provisional. An exact Muse snapshot always wins,
+ // including when a message was posted later than its local click.
+ const liveViews=new WeakMap();
+ function replyPlan(r,text=r.partial??answerText(r)){
+   const notice=r.officialNotices?.find?.(n=>n?.text===text&&n.account===r.account&&n.layout);
+   const saved=notice?.bubbles||r.bubbles,format=notice?.layout||r.layout;
+   const matched=Array.isArray(saved)&&saved.join('\n\n')===text;
+   const layout=Array.isArray(format?.styles)&&(!text||matched&&format.styles.length===saved.length)?format:null;
+   const order=Array.isArray(layout?.order)?layout.order.slice():[];
+   const inline=new Map(),plan={parts:matched?saved:[text],layout,order,inline};
+   if(!r.followups?.length||r.inboxStatus||deliveryEnded(r))return plan;
+   const placed=new Set();
    let replied=false;
-   for(const entry of r.layout.order){
+   for(const entry of order){
      if(!Array.isArray(entry))continue;
      const [kind,id]=entry;
      if(kind!=='follow'){replied=true;continue}
-     if(!replied||typeof id!=='string'||result.has(id))continue;
+     placed.add(id);
      const f=r.followups.find(m=>m.id===id&&m.account===r.account);
-     if(f&&!f.question)result.set(id,f)
+     if(replied&&f&&!f.question)inline.set(id,f)
    }
-   return result
+   const pending=r.followups.filter(f=>{
+     const a=f.afterReply;
+     return !f.question&&!placed.has(f.id)&&a?.account&&a.account===r.account&&
+       (!f.account||f.account===r.account)&&Number.isInteger(a.offset)&&a.offset>0&&a.offset<=text.length&&
+       text.slice(Math.max(0,a.offset-48),a.offset)===a.tail
+   });
+   if(!pending.length)return plan;
+   if(order.length){
+     // A snapshot may predate a queued message. Keep all existing cards
+     // and native boundaries; never split a verified assistant bubble.
+     const ends=[];
+     let end=0;
+     for(const part of plan.parts){end+=part.length;ends.push(end);end+=2}
+     for(const f of pending.reverse()){
+       const offset=f.afterReply.offset;
+       const next=order.findIndex(e=>e?.[0]==='text'&&ends[e[1]]>offset);
+       order.splice(next<0?order.length:Math.max(1,next),0,['follow',f.id]);
+       inline.set(f.id,f)
+     }
+     return plan
+   }
+   // Without a snapshot only split at a recorded send boundary. Paragraphs
+   // inside a single official bubble are not message separators.
+   const parts=[];
+   let pos=0;
+   function add(end){
+     const start=pos&&text.startsWith('\n\n',pos)?pos+2:pos;
+     if(end>start)order.push(['text',parts.push(text.slice(start,end))-1]);
+     pos=end
+   }
+   for(const f of pending){
+     if(f.afterReply.offset<pos)continue;
+     add(f.afterReply.offset);
+     order.push(['follow',f.id]);inline.set(f.id,f)
+   }
+   add(text.length);
+   return {parts,layout:null,order,inline}
+ }
+ function rememberOrder(r){
+   if(!r.followups?.length||!r.account||!r.bubbles?.length||!Array.isArray(r.layout?.order))return;
+   let offset=0;
+   for(const e of r.layout.order){
+     if(e?.[0]==='text'&&typeof r.bubbles[e[1]]==='string'){
+       offset+=r.bubbles[e[1]].length+(offset?2:0)
+     }else if(e?.[0]==='follow'){
+       const f=r.followups.find(m=>m.id===e[1]&&m.account===r.account);
+       if(f)markPosition(r,f,r.bubbles.join('\n\n'),offset)
+     }
+   }
+ }
+ function markPosition(r,f,text,offset=text.length){
+   if(!offset||!r.account){delete f.afterReply;return}
+   f.afterReply={account:r.account,offset,tail:text.slice(Math.max(0,offset-48),offset)}
  }
  function followupNode(f){
    const el=node('div','mc-follow');el.dataset.sendId=f.id;
@@ -1167,10 +1225,11 @@
  }
  function drawFollowups(r,body=document.getElementById('turn-'+r.time+'-1')?.querySelector('.mc-body')){
    if(!body)return;
-   const inline=inlineSends(r);
+   const {inline}=replyPlan(r);
    body.querySelectorAll('.mc-follow').forEach(n=>n.remove());
    for(const f of r.followups||[])if(!inline.has(f.id))body.append(followupNode(f));
-   drawMoods(r,body)
+   drawMoods(r,body);
+   liveViews.get(r)?.()
  }
  // A definitive refusal applies only to that channel. Never reopen it on
  // another SSE tick, or persist transient channel tokens in chat history.
@@ -1223,7 +1282,9 @@
    if(attachments.length>10)return warn('连同引用最多 10 个附件。');
    if((r.followups?.length||0)>=40)return warn('本轮已追加 40 条，请在下一轮发送。');
    if(text.length>6000)return warn('单条补充消息最多 6000 字。');
-   (r.followups||=[]).push({id:crypto.randomUUID(),text,attachments,state:'pending'});
+   const f={id:crypto.randomUUID(),text,attachments,state:'pending'};
+   if(r.kind==='chat'&&r.partial)markPosition(r,f,r.partial);
+   (r.followups||=[]).push(f);
    input.value='';refs=[];quote=null;tray();input.focus();warn('');drawFollowups(r);bottom();save(r);flush(r)
  }
  function stopChat(){
@@ -1233,12 +1294,14 @@
    const key=liveKey;
    const current=controller;
    if(key)api('/studio-chat/'+key+'/stop',{method:'POST',body:'{}',signal:AbortSignal.timeout(10000)}).then(reply=>{
-     if(!reply.requested)throw Error()
+     if(!reply.requested)throw Error();
+     if(!reply.listening)current?.abort()
    }).catch(()=>{
      if(key!==liveKey)return;
      if(!controller){ending=false;update()}
      warn('未能确认 Muse 已停止，请核对任务状态。')
-   }).finally(()=>current?.abort());
+     current?.abort()
+   });
    else current?.abort()
  }
  function settle(r){
@@ -1352,12 +1415,14 @@
        }
        if(data.revision>watch.revision){
          const change=data.changes;
+         if(change.thread)bindThread(r,data.account,change.thread);
          const unconfirmed=deliveryEnded(r);
          if(Array.isArray(change.bubbles)&&change.bubbles.length&&change.bubbles.every(b=>typeof b==='string')){
            r.bubbles=change.bubbles;r.answer=r.bubbles.join('\n\n')
          }
          if(Array.isArray(change.layout?.styles))r.layout=change.layout;
          else if(change.bubbles)delete r.layout;
+         if(change.layout)rememberOrder(r);
          if(change.widgets){
            const received=readWidgets(change.widgets);
            for(const item of received){
@@ -1369,13 +1434,16 @@
          if(change.task)applyTask(r,change.task);
          if(change.acks)applyAcks(r,change);
          applyMoods(r,change.moods);
-         if(!change.layout&&!change.bubbles&&!change.assets&&!change.videos&&!change.video&&!change.widgets&&!(change.acks&&inlineSends(r).size)){
+         if(!change.layout&&!change.bubbles&&!change.assets&&!change.videos&&!change.video&&!change.widgets&&!(change.acks&&replyPlan(r).inline.size)){
            watch.revision=data.revision;
            redraw();await save(r);rememberInboxes();
            continuePolling();return
          }
          if(change.assets)r.nativeAssets=taskAssets(change.assets);
          for(const file of change.videos||(change.video?[change.video]:[]))receivedVideo(r,file);
+         if(r.stopped&&(change.video||change.videos?.length)){
+           delete r.stopped;delete r.error;delete r.localNotice
+         }
          if(hasReply(r)){
            delete r.inboxStatus;r.receivedAt=Date.now()
          }
@@ -1441,6 +1509,10 @@
      }
    }
  }
+ function bindThread(r,account,id){
+   if(!account||account!==r.account||typeof id!=='string'||id==='new'||!/^[\w-]{1,160}$/.test(id))return;
+   r.thread={account,id}
+ }
  function activity(r,info){
    if(typeof info.official_notice==='string'&&info.official_notice){
      const texts=Array.isArray(info.notice_bubbles)&&info.notice_bubbles.every(t=>typeof t==='string')&&
@@ -1486,7 +1558,7 @@
            f.state='unknown';delete f.receipt
          }
        }
-       drawFollowups(r)
+       delete r.thread;r.account=account;drawFollowups(r)
      }
      r.account=r.nativeAccount=account
    }
@@ -1501,11 +1573,20 @@
      }
      drawFollowups(r)
    }
-   if(info.assignment)save(r);
+   if(info.thread)bindThread(r,info.account,info.thread);
+   if(info.stopped)r.stopped=true;
+   if(info.assignment||info.thread||info.stopped)save(r);
    if(info.inbox)listen(r,info.inbox);
    if(info.waiting&&r===activeTurn&&!waitNotice.parentNode)badge.append(waitNotice);
-   if(Array.isArray(info.layout?.styles))r.layout=info.layout;
-   if(Array.isArray(info.bubbles)&&info.bubbles.every(b=>typeof b==='string'))r.bubbles=info.bubbles;
+   const structure=Array.isArray(info.layout?.styles)||Array.isArray(info.bubbles)&&info.bubbles.length;
+   if(structure&&(!info.bubbles||info.bubbles.length||!r.bubbles?.length)){
+     if(Array.isArray(info.layout?.styles))r.layout=info.layout;
+     else delete r.layout;
+     if(Array.isArray(info.bubbles)&&info.bubbles.every(b=>typeof b==='string'))r.bubbles=info.bubbles;
+     rememberOrder(r);
+     if(r.followups?.length)drawFollowups(r);
+     else liveViews.get(r)?.()
+   }
    if(r.kind==='chat'){
      if(info.video&&receivedVideo(r,info.video)){
        save(r);window.mvRecent()
@@ -1534,7 +1615,7 @@
      if(transferred.length)drawFollowups(r)
    }
    const moodChanged=applyMoods(r,info.moods);
-   if(applyAcks(r,info)||moodChanged)save(r);
+   if(applyAcks(r,info)||moodChanged||structure)save(r);
    applyTask(r,info);
    if(r.kind==='chat'){
      if(!info.video&&('status' in info||info.step||info.steps||info.description))r.liveLabel=taskLabel(info);
@@ -1733,7 +1814,8 @@
    const done=!failed&&!officialRunning&&!!(officialDone||r?.receivedAt||r?.answer||
      (r?.output&&r!==activeTurn)||mvTaskState(t?.status)==='completed');
    const needsChoice=r?.liveQuestion&&!r.followups?.some(f=>f.question===r.liveQuestion.id);
-   const state=officialDone||officialFailure||officialRunning?official:failed?'未完成':done?'已完成':paused?'查询暂停':needsChoice?'等待选择':t?.status==='queued'?'排队中':'进行中';
+   const textReply=r?.kind==='chat'&&r.answer&&!r.output&&!r.nativeAssets?.length&&!r.widgets?.length;
+   const state=officialDone||officialFailure||officialRunning?official:r?.stopped?'已请求中止':failed?'未完成':done?(textReply?'已回复':'已完成'):paused?'查询暂停':needsChoice?'等待选择':t?.status==='queued'?'排队中':'进行中';
    const byStep=new Map();
    const eventFrom=(source,label,index)=>{
      if(!byStep.has(source)){
@@ -2594,10 +2676,9 @@
    }
    return bubble
  }
- function nativeOrder(body,layout,groups,lazy,r){
-   if(!Array.isArray(layout?.order))return;
-   const used=new Set(),counts=new Map(),inline=inlineSends(r);
-   for(const entry of layout.order){
+ function nativeOrder(body,{order,inline},groups,lazy){
+   const used=new Set(),counts=new Map();
+   for(const entry of order){
      if(!Array.isArray(entry))continue;
      const [kind,index]=entry,items=groups.get(kind);
      if(kind==='follow'&&inline.has(index)){
@@ -2998,11 +3079,8 @@
        }catch{warn('无法回看接点，请检查成片是否仍在媒体库。')}
      }))
    }
-   const notice=!mine&&r.officialNotices?.find?.(n=>n?.text===text&&n.account===r.account&&n.layout);
-   const saved=notice?.bubbles||r.bubbles,format=notice?.layout||r.layout;
-   const parts=!mine&&Array.isArray(saved)&&saved.join('\n\n')===text?saved:[text];
-   const layout=!mine&&Array.isArray(format?.styles)&&(!text||
-     (parts===saved&&format.styles.length===parts.length))?format:null;
+   const plan=mine?{parts:[text]}:replyPlan(r,text);
+   const {parts,layout}=plan;
    if(text){
      for(const [index,part] of parts.entries()){
        const el=mine?node('div','mc-text',part):layout?nativeBubble(part,layout,index):
@@ -3011,17 +3089,17 @@
        if(!mine)group('text',[el])
      }
    }
-   if(!mine&&r.localNotice)body.append(node('div','mc-hint','工作台 · '+r.localNotice));
    if(!mine&&r.referenceOnly){
      const link=node('a','mc-hint','下载原附件（未确认为成片）');
      link.href=url(r.referenceOnly);link.download=r.referenceOnly.name;body.append(link)
    }
    if(mine){drawReceipt(r,body);drawFollowups(r,body)}
    if(!mine&&(!r.error||r.missingVideo||r.widgets?.some(w=>w.kind==='document'||w.kind==='markdown')))widgets(body,r,layout,group);
-   if(layout){
-     nativeOrder(body,layout,groups,lazy,r);
+   if(plan.order?.length){
+     nativeOrder(body,plan,groups,lazy);
      if(r.followups?.length)drawMoods(r,body,true)
    }
+   if(!mine&&r.localNotice)body.append(node('div','mc-hint','工作台 · '+r.localNotice));
    const asset=assets.length===1?assets[0]:null;
    if(r.output&&!mine&&r.attachments.some(a=>a.kind===r.output.kind)){
      const src=r.attachments.find(a=>a.kind===r.output.kind);
@@ -3143,7 +3221,9 @@
    const history=origin?[...rows.slice(0,rows.indexOf(origin)),...chain]:rows;
    for(const t of history.slice().reverse()){
      if(t.time<=r.since||messages.length>=24||budget<100)break;
-     if(t.time>=r.time||t.error)continue;
+     if(t.time>=r.time)continue;
+     if(t.error&&!t.stopped)continue;
+     if(t.stopped)previousAccount??=t.account||'';
      // A pending media card still belongs to its account. It is not a reply
      // to replay on another account, nor evidence that generation succeeded.
      if(!t.inboxStatus&&!hasReply(t))continue;
@@ -3163,9 +3243,16 @@
    messages.push({role:'user',content:text});
    update();redraw();
    const answering=chain.at(-1);
-   const body={messages,previous_account:previousAccount||'',choice_reply:!!answering,
+   const body={messages,delivery_id:r.deliveryId,previous_account:previousAccount||'',choice_reply:!!answering,
      detached:!!answering&&answering.time!==r.previousTime,
      files:attachments.map((data,i)=>({name:originals[i].name,data}))};
+   const prior=history.find(t=>t.time===r.previousTime&&t.time>r.since);
+   if(!body.detached&&prior?.thread?.account&&prior.account===prior.thread.account&&prior.account===previousAccount){
+     body.previous_thread=prior.thread.id;
+     const last=prior.followups?.findLast(f=>f.account===prior.account&&['sent','posted'].includes(f.state));
+     const prompt=last?last.text:prior.instruction??prior.prompt;
+     body.previous_send=Array.from(prompt.replace(/\s+/g,'')).slice(0,512).join('')
+   }
    const res=await request('/studio-chat/turn',{method:'POST',signal,body:JSON.stringify(body)});
    if(!res.ok){
      const info=await res.json().catch(()=>({}));
@@ -3229,6 +3316,7 @@
      reader.cancel().catch(()=>{});
      reader.releaseLock()
    }
+   if(r.stopped)throw new DOMException('已请求中止','AbortError');
    if(!answer&&receiptFailed(r.receipt))throw Error(r.receipt.text);
    if(!finished)throw Error('回复连接已中断，请重新编辑后发送。');
    return answer
@@ -3310,7 +3398,7 @@
    r.followups=r.followups.filter(f=>!pending.includes(f));
    return {since:r.since,kind:'chat',preset:'auto',prompt:first.text,instruction:first.text,
      params:{},attachments:first.attachments||[],time:nextTurnTime(),previousTime:r.time,
-     followups:rest.map(f=>({...f,account:undefined,state:'pending'}))}
+     followups:rest.map(f=>({...f,afterReply:undefined,account:undefined,state:'pending'}))}
  }
  async function run(r,holder){
    activeTurn=r;liveKey='';ending=false;if(!r.job)controller=new AbortController();
@@ -3355,7 +3443,7 @@
    try{
      setWork(r,r.job?'恢复任务查询':r.attachments.length?'准备参考附件':'正在发送');record(r,r.work);
      if(!r.job){
-       r.kind='chat';
+       r.kind='chat';r.deliveryId=crypto.randomUUID();
        const sources=choiceChain(r)[0]?.attachments||r.attachments;
        show(sources.length?'正在准备附件…':'正在发送…');await save(r);
        // A desktop update may serve new assets while its original server is
@@ -3379,18 +3467,34 @@
          let lastSaved=0,frame=0,live=null;
          const paint=()=>{
            frame=0;
+           if(first)return;
            if(!live){
-             live=node('div','mc-text');
+             live=node('div','mc-body');
              holder.replaceChildren(live)
            }
            live.hidden=!r.partial&&!!r.output;
-           live.textContent=r.partial||r.work||'正在接续任务';
+           const plan=replyPlan(r),groups=new Map();
+           const texts=plan.parts.map((part,i)=>{
+             const el=plan.layout&&part?nativeBubble(part,plan.layout,i):
+               node('div','mc-text',part||r.work||'正在接续任务');
+             return {nodes:[el]}
+           });
+           groups.set('text',texts);
+           live.replaceChildren(...texts.flatMap(t=>t.nodes));
+           nativeOrder(live,plan,groups,false);
+           drawMoods(r,live,true);
            if(pinned)bottom()
          };
+         liveViews.set(r,()=>{if(!first&&!frame)frame=requestAnimationFrame(paint)});
          try{r.answer=await stream(r,data,originals,(part,clip)=>{
            if(first&&part)record(r,'接收回复正文');
            if(part&&!r.receipt&&(!r.liveLabel||/等待 Muse 回复/.test(r.liveLabel)))setWork(r,'正在回复');
+           const revised=r.partial&&!part.startsWith(r.partial);
+           if(revised)for(const f of r.followups||[]){
+             if(f.afterReply&&!part.startsWith(r.partial.slice(0,f.afterReply.offset)))delete f.afterReply
+           }
            first=false;r.partial=part;
+           if(revised&&r.followups?.length)drawFollowups(r);
            if(clip){
              cancelAnimationFrame(frame);paint();
              const block=node('div','mc-body'),player=media(clip);
@@ -3404,7 +3508,7 @@
              checkpointReply()
            }
          })}
-         finally{clearInterval(tick);cancelAnimationFrame(frame)}
+         finally{liveViews.delete(r);clearInterval(tick);cancelAnimationFrame(frame)}
          r.replyFormat=3;
          delete r.partial;
          if(r.missingVideo&&!r.undelivered&&!r.widgets?.some(w=>w.kind==='choices')){
@@ -3420,8 +3524,8 @@
      }
      if(r.job)await poll(r,show)
    }catch(e){
-     const reason=e.name==='AbortError'?'已停止接收回复':e.name==='TimeoutError'?'等待超时，请核对任务记录。':e.message==='Failed to fetch'?'网络连接已中断，请核对任务记录后重试。':e.message;
-     if(r.partial){r.answer=r.partial;r.localNotice=reason}
+     const reason=r.stopped?'已请求中止，仍会接收原对话的新消息。':e.name==='AbortError'?'已停止接收回复':e.name==='TimeoutError'?'等待超时，请核对任务记录。':e.message==='Failed to fetch'?'网络连接已中断，请核对任务记录后重试。':e.message;
+     if(r.partial){r.answer=r.partial;r.replyFormat=3;r.localNotice=reason}
      r.error=reason;delete r.partial
    }
    finally{
@@ -3768,6 +3872,35 @@
    else if(typeof r.job.signature!=='string')delete r.job.signature;
    return true
  }
+ // An interrupted tab may have missed the final inbox event. Only an
+ // exact local delivery receipt can restore it. Never replay the prompt.
+ async function recoverDeliveries(){
+   for(const r of rows){
+     if(r.kind!=='chat'||!r.account||r.output||!r.error||
+        (!r.stopped&&r.error!=='已停止接收回复'))continue;
+     const id=r.deliveryId||r.followups?.at(-1)?.id;
+     if(!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(id))continue;
+     try{
+       const data=await api('/studio-chat/recovered',{method:'POST',
+         body:JSON.stringify({account:r.account,delivery_id:id}),signal:AbortSignal.timeout(4000)});
+       if(!data.videos?.length||!rows.includes(r)||r.output||activeTurn===r||
+          (r.thread?.id&&data.thread!==r.thread.id))continue;
+       if(data.bubbles){
+         if(!Array.isArray(data.bubbles)||!data.bubbles.every(t=>typeof t==='string')||
+            !data.bubbles.join('\n\n').startsWith(r.answer||'')||data.layout?.styles?.length!==data.bubbles.length)continue;
+         r.bubbles=data.bubbles;r.layout=data.layout;r.replyFormat=3;
+         r.answer=data.bubbles.join('\n\n');rememberOrder(r)
+       }
+       for(const video of data.videos)receivedVideo(r,video);
+       bindThread(r,r.account,data.thread);
+       delete r.error;delete r.stopped;delete r.localNotice;
+       const row=document.getElementById('turn-'+r.time+'-0');
+       drawFollowups(r);
+       if(row)replaceReply(row,r);
+       redraw();await save(r)
+     }catch{/* Leave the original record intact if the old server lacks recovery. */}
+   }
+ }
  async function init(){
    try{
      db=await new Promise((ok,no)=>{
@@ -3821,8 +3954,7 @@
        if(clean!==r.answer){r.originalAnswer=r.answer;r.answer=clean}
      }
      r.receipt=r.job&&!r.error?readReceipt(r.receipt):finalReceipt(r);
-     history.append(render(r,true,lazy));
-     if(r.job&&!r.error){const holder=node('div','mc-row');history.append(holder);waiting.push([r,holder])}
+     if(r.job&&!r.error){history.append(render(r,true,lazy));const holder=node('div','mc-row');history.append(holder);waiting.push([r,holder])}
      else{
        if(r.inboxStatus){
          if(r.error||hasReply(r))delete r.inboxStatus;
@@ -3831,15 +3963,18 @@
        if(!r.inboxStatus&&!r.error&&!hasReply(r)){
          const key='mv.chat.partial.'+r.time;
          const partial=sessionStorage.getItem(key)??r.partial;
-         r.error=(partial?partial+'\n\n':'')+'上次回复已中断，请核对任务记录后再试。';
+         r.error='上次回复已中断，请核对任务记录后再试。';
+         if(partial){r.answer=partial;r.replyFormat=3;r.localNotice=r.error}
          delete r.partial;
          if(partial!=null)transaction(s=>s.put(r)).then(()=>sessionStorage.removeItem(key)).catch(()=>{})
        }
+       history.append(render(r,true,lazy));
        if(!deliveryEnded(r))history.append(render(r,false,lazy))
      }
    }
    if(!rows.length)empty();else list.replaceChildren(history);
    loaded=true;remember();update();bottom();
+   recoverDeliveries();
    const preference=localStorage.getItem('mv.side');
    if(!root.hidden&&side.hidden&&(preference==='open'||(!preference&&innerWidth>=1320)))openTasks(false);
    for(const pair of waiting)await run(...pair)

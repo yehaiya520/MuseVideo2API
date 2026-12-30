@@ -93,7 +93,7 @@ with sync_playwright() as pw:
     a=sent(1)
     event(account=owners[0],acks=[dict(id=a,state='sent')])
     event(moods=[dict(id='',text='🎉'),dict(id=a,text='👍🏽')])
-    expect(p.locator('.mc-row.mine .mc-mood')).to_have_text(['🎉','👍🏽'])
+    expect(p.locator(':is(.mc-row.mine,.mc-follow.mine) .mc-mood')).to_have_text(['🎉','👍🏽'])
     expect(p.locator('.mc-follow .mc-mood')).to_have_text('👍🏽')
     send('回执未知')
     b=sent(2)
@@ -108,7 +108,7 @@ with sync_playwright() as pw:
     assign(1,unsent=[q])
     event(account=owners[1],channel='b',carried=[a])
     c=sent(5)
-    expect(p.locator('.mc-row.mine .mc-mood')).to_have_count(0)
+    expect(p.locator(':is(.mc-row.mine,.mc-follow.mine) .mc-mood')).to_have_count(0)
     assert [path for path,_ in posts]==['/studio-chat/a/continue']*3+['/studio-chat/b/continue']*2
     assert posts[3][1]['id']==q and posts[4][1]['text']=='正在换号时追加'
     event(account=owners[1],acks=[dict(id=k,state='sent') for k in [q,c]])

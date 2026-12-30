@@ -600,6 +600,92 @@ with tempfile.TemporaryDirectory() as tmp:
     # Streaming text without a mounted Stop button must not hide a video either.
     live_video_turn(True)
     print('Live partial and final videos delivered without a follow-up, no duplicate on passive reads')
+    # Reach the real Stop route during a native stream. The worker must
+    # release its turn while read-only late delivery remains attached.
+    def check_thread_binding():
+        page=Mock()
+        context=SimpleNamespace(owner='first',previous_thread='sample-1',previous_send='收尾')
+        worker=SimpleNamespace(page=page,current_acc_id='other',_wait_ws_ready=Mock(return_value=True))
+        rs.restore_thread(worker,context,threading.Event())
+        page.send.assert_not_called()
+        page.js.assert_not_called()
+        worker.current_acc_id='first'
+        page.js.side_effect=[False,True,True]
+        rs.restore_thread(worker,context,threading.Event())
+        page.send.assert_called_once_with('Page.navigate',{'url':'https://muse.ai/thread/sample-1'})
+        assert json.dumps([dict(caption='收尾')]) in page.js.call_args.args[0]
+        page.js.side_effect=None
+        page.js.return_value=False
+        with patch('time.monotonic',side_effect=[0,30]):
+            try:rs.restore_thread(worker,context,threading.Event())
+            except RuntimeError as e:assert '未发送' in str(e)
+            else:raise AssertionError('unverified thread accepted')
+    check_thread_binding()
+
+    def stop_and_receive():
+        from uuid import uuid4
+        cancel=next(r.endpoint for r in api.app.routes if getattr(r,'path','')=='/studio-chat/{key}/stop')
+        clock[0]=0
+        sent.clear()
+        prompt=rs.ContextPrompt('原请求')
+        prompt.listen=True
+        prompt.delivery_id=str(uuid4())
+        relay=rs.ChatRelay(prompt)
+        token=rs._chat_relay.set(relay)
+        class Clock(threading.Event):
+            def wait(self,t):
+                clock[0]+=t
+                assert clock[0]<8
+                return self.is_set()
+        stop=Clock()
+        snap=dict(thread='original',texts=['收到','核对中'],layout=dict(styles=[[],[]],order=[['text',0],['text',1]]))
+        channel=None
+        packets=[]
+        try:
+            with patch.object(engine,'_send',sent.append),patch.object(type(engine),'page',new=object()), \
+                 patch.object(type(engine),'current_acc_id',new='demo'),patch('time.monotonic',lambda:clock[0]), \
+                 patch.object(engine,'_poll_chat',lambda:(2,'核对中',True) if sent else (0,'',False)), \
+                 patch.object(rs,'read_receipts',return_value=[]),patch.object(rw.Monitor,'sample',return_value=None), \
+                 patch.object(rs,'reply_snapshot',return_value=snap),patch.object(rs,'chat_cards',return_value=[]), \
+                 patch.object(rw.Monitor,'finish') as finish:
+                for piece in engine._chat_stream_turn(prompt,180,stop):
+                    if not isinstance(piece,rs.Activity):continue
+                    data=piece.info
+                    packets.append(data)
+                    channel=data.get('channel',channel)
+                    if data.get('bubbles'):
+                        assert data['bubbles']==snap['texts'] and channel
+                        assert cancel(channel)==dict(requested=True,listening=True)
+                finish.assert_called_once_with(True)
+                assert sent==['原请求'] and packets[-1]['stopped'] and not stop.is_set()
+                assert any(d.get('thread')=='original' for d in packets)
+                assert relay.inbox and relay.inbox.thread=='original'
+                assert not cancel(channel)['requested']
+                name='a'*32+'.mp4'
+                path=Path(engine.cfg.media_dir)
+                path.mkdir(parents=True,exist_ok=True)
+                (path/name).write_bytes(b'video')
+                video=dict(filename=name,url='/v1/media/'+name,bytes=5)
+                with patch.object(rs,'chat_cards',return_value=[dict(src='late')]), \
+                     patch.object(rs,'take_video',return_value=video) as fetch:
+                    snap['thread']='unrelated'
+                    relay.inbox.sample()
+                    fetch.assert_not_called()
+                    snap['thread']='original'
+                    relay.inbox.sample()
+                    relay.inbox.sample()
+                    fetch.assert_called_once()
+                assert relay.inbox.update['videos']==[video]
+                key=relay.inbox.delivery
+                assert rs.read_delivery(path,key)['videos']==[video]
+                assert not rs.read_delivery(path,key.model_copy(update={'account':'another'}))
+                (path/name).write_bytes(b'')
+                assert not rs.read_delivery(path,key)
+        finally:
+            rs._chat_relay.reset(token)
+    stop_and_receive()
+    print('Stopped worker retained exact thread, live bubbles and late video, no replay or cross-account delivery')
+
     # One poster can still be loading when a second, playable card arrives.
     tracker=rs.TurnVideos()
     source=SimpleNamespace(engine=engine,channel=SimpleNamespace(hashes=set()),monitor=Mock(open=True))

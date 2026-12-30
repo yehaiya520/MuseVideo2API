@@ -164,6 +164,9 @@ class Upload(BaseModel):
 
 class NativeTurn(BaseModel):
     previous_account: str = Field(default='',max_length=256)
+    delivery_id: str = Field(default='',pattern=r'^(?:[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})?$')
+    previous_thread: str = Field(default='',max_length=160,pattern=r'^[a-zA-Z0-9_-]*$')
+    previous_send: str = Field(default='',max_length=1024)
     detached: bool = False
     choice_reply: bool = False
     timeout: int | None = Field(default=None,ge=1,le=600)
@@ -312,6 +315,7 @@ class Channel:
         self.key=secrets.token_urlsafe(24)
         self.stop=stop
         self.cancelled=False
+        self.native_live=False
         self.ids=set()
         self.queue=deque()
         self.lock=threading.Lock()
@@ -717,8 +721,10 @@ REPLY_SNAPSHOT = (r"""((keys,moodsOnly=false)=>{
    }
    return ''
  });
+ const thread=location.origin==='https://muse.ai'&&location.pathname.match(/^\/thread\/([a-zA-Z0-9_-]{1,160})$/);
+ const binding=thread&&thread[1]!=='new'?{thread:thread[1]}:{};
  const reactions=moods.some(Boolean)?moods:[];
- if(moodsOnly)return {moods:reactions};
+ if(moodsOnly)return {...binding,moods:reactions};
  const user='[data-message-author-role=user],[class*=chat-user-bubble],[class*=hatch-user-bubble-bg]';
  const agent='.hatch-chat-groupable-bubble[class*=hatch-agent-bubble-bg],[data-message-author-role=assistant]';
  const owned=n=>(users[0].compareDocumentPosition(n)&4)&&!n.closest(outside+','+user)&&
@@ -838,7 +844,7 @@ REPLY_SNAPSHOT = (r"""((keys,moodsOnly=false)=>{
     [n.dataset.testid,n.innerText,n.disabled,n.ariaDisabled,n.querySelector('[data-testid^="hatch-chat-file-card-"]')?.dataset.testid]);
  const controls=bubbles.flatMap(b=>[...b.querySelectorAll('button,[role=button],[role=radio],[data-testid*="quick-reply"],[data-testid*="suggestion"]')]
     .filter(n=>owned(n)&&!n.closest('pre,code,a,[data-pel-click="text_with_button_click"],[disabled],[aria-disabled=true]')&&n.innerText?.trim()).map(n=>n.innerText.trim()));
- return {texts,layout,videoKeys:seen.video.map(v=>({src:v.src,poster:v.cover})),moods:reactions,images:signature('[data-testid^="hatch-chat-attachment-presentation-image"] img,img[data-testid^="hatch-chat-attachment-presentation-image"]'),
+ return {...binding,texts,layout,videoKeys:seen.video.map(v=>({src:v.src,poster:v.cover})),moods:reactions,images:signature('[data-testid^="hatch-chat-attachment-presentation-image"] img,img[data-testid^="hatch-chat-attachment-presentation-image"]'),
          widgets:signature('[data-testid^="hatch-chat-attachment-presentation-file"],[data-testid^="hatch-chat-attachment-presentation-audio"],[class*=hatch-agent-bubble-bg][role=button]:has(img)').concat(controls)};
 })""".replace('__USERS__',TURN_USERS).replace('__BODY__',CLEAN.split('var nonEmpty')[0]))
 
@@ -917,6 +923,47 @@ class TurnVideos:
             yield video
 
 
+class LateReceipt(BaseModel):
+    account: str = Field(min_length=1,max_length=256)
+    delivery_id: str = Field(pattern=r'^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$')
+
+
+def receipt_path(media, request):
+    # Never use a filename or account string supplied by a client as a path.
+    key=hashlib.sha256(json.dumps([request.account,request.delivery_id]).encode()).hexdigest()
+    return Path(media).resolve().parent/'studio-deliveries'/(key+'.json')
+
+
+def remember_delivery(media,request,videos,thread='',**fields):
+    # Only file references are needed for normal interrupted deliveries.
+    # Do not persist user prompts, page credentials or remote media URLs.
+    path=receipt_path(media,request)
+    path.parent.mkdir(exist_ok=True)
+    if path.parent.resolve()!=path.parent:raise OSError('无效的接收目录')
+    tmp=path.with_suffix('.'+secrets.token_hex(8)+'.tmp')
+    try:
+        with tmp.open('x',encoding='utf8') as file:
+            json.dump(dict(videos=videos,thread=thread,**fields),file)
+        tmp.replace(path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def read_delivery(media,request):
+    path=receipt_path(media,request)
+    try:
+        if path.resolve()!=path or path.stat().st_size>4_000_000:return {}
+        data=json.loads(path.read_text(encoding='utf8'))
+        for video in data['videos']:
+            name=video['filename']
+            if not re.fullmatch(r'[0-9a-f]{32}\.(mp4|webm|mov)',name) or video['url']!='/v1/media/'+name:return {}
+            clip=Path(media).resolve()/name
+            if clip.resolve()!=clip or not clip.is_file() or clip.stat().st_size!=video['bytes']:return {}
+        return data
+    except (OSError,ValueError,TypeError,KeyError):
+        return {}
+
+
 class Inbox:
     """A finished turn can still receive messages. Keep its page on its owner
     thread, without holding a generation slot or an account lease."""
@@ -929,6 +976,8 @@ class Inbox:
             channel=SimpleNamespace(hashes=set(turn.channel.hashes)),monitor=turn.monitor)
         self.keys=[turn.key,*turn.posted]
         self.snapshot=snapshot
+        self.delivery=None
+        self.thread=(snapshot or {}).get('thread') or getattr(turn,'thread_id','')
         self.posted_ids=list(getattr(turn.channel,'posted_keys',{}))
         self.pending={mid:index for index,mid in enumerate(self.posted_ids,1)
                       if mid in turn.channel.pending and index<len(self.keys)}
@@ -953,7 +1002,7 @@ class Inbox:
     def sample(self):
         turn=self.turn
         snapshot=reply_snapshot(turn.engine.page,self.keys)
-        if snapshot is None:return
+        if snapshot is None or (self.thread and snapshot.get('thread')!=self.thread):return
         previous=self.snapshot or {}
         change={}
         if self.pending:
@@ -971,6 +1020,8 @@ class Inbox:
                         self.receipts[mid]=dict(id=mid,state='unknown',receipt=receipt)
                 if self.receipts and list(self.receipts.values())!=self.update.get('acks'):
                     change['acks']=list(self.receipts.values())
+        if not self.thread and snapshot.get('thread'):
+            self.thread=change['thread']=snapshot['thread']
         if snapshot.get('moods',[])!=previous.get('moods',[]):
             change['moods']=message_moods(snapshot,self.posted_ids)
         if snapshot['texts'] and snapshot['texts']!=previous.get('texts'):
@@ -985,6 +1036,11 @@ class Inbox:
             else:snapshot['widgets']=previous.get('widgets')
         for video in self.videos.collect(turn,chat_cards(turn),self.closed.is_set):
             change.setdefault('videos',list(self.update.get('videos',[]))).append(video)
+        if self.delivery and change.get('videos'):
+            try:
+                remember_delivery(turn.engine.cfg.media_dir,self.delivery,change['videos'],self.thread)
+            except OSError:
+                pass  # The live receiver still gets the file when disk caching fails.
         layout=self.videos.layout(snapshot,self.posted_ids)
         if layout is not None and (layout!=self.layout or 'bubbles' in change):
             change['layout']=layout
@@ -1035,7 +1091,11 @@ def native_events(turn,prompt,stop):
     previous=None
     reminder=time.monotonic()+60
     check_media=time.monotonic()+1
+    structure=None
+    posted=0
+    turn.channel.native_live=True
     while not stop.wait(.12):
+        if turn.channel.cancelled is True:return
         turn._poll_chat()
         now=time.monotonic()
         current=(turn.observed,turn.snapshot)
@@ -1054,13 +1114,31 @@ def native_events(turn,prompt,stop):
         # A reaction belongs to the user's message. It can arrive before
         # the reply and must never count as a completed text or media reply.
         waiting=not turn.native_busy and not (turn.out or turn.snapshot=='\u2063')
-        if now>=check_media:
+        if now>=check_media or (isinstance(turn.posted,list) and len(turn.posted)!=posted):
+            posted=len(turn.posted) if isinstance(turn.posted,list) else 0
             check_media=now+(1 if waiting else 1.5)
             try:
-                snapshot=reply_snapshot(turn.engine.page,[turn.key,*turn.posted],moods_only=not waiting)
+                snapshot=reply_snapshot(turn.engine.page,[turn.key,*turn.posted],moods_only=not waiting and not turn.out and not posted)
             except Exception:
                 snapshot=None
             if snapshot is not None:
+                if snapshot.get('thread') and not turn.thread_id:
+                    turn.thread_id=snapshot['thread']
+                    yield Activity(turn.engine,thread=turn.thread_id)
+                # Preserve real bubble boundaries while the user can still
+                # interrupt. Only reconcile a probe ending in the current reply.
+                texts=snapshot.get('texts')
+                if texts and snapshot.get('layout') and turn.out:
+                    full='\n\n'.join(texts)
+                    if full!=turn.out and texts[-1]==turn.current and len(texts)>1:
+                        turn.prefix=full[:-len(turn.current)]
+                        turn.out=full
+                        yield Revision('',full)
+                    if full==turn.out:
+                        layout=turn.videos.layout(snapshot,turn.channel.posted_keys)
+                        if structure!=(texts,layout):
+                            structure=(texts,layout)
+                            yield Activity(turn.engine,bubbles=texts,layout=layout)
                 moods=message_moods(snapshot,turn.channel.posted_keys)
                 if moods!=turn.moods:
                     turn.moods=moods
@@ -1182,7 +1260,10 @@ def chat_scheduler(api, inboxes=None):
                         listener=relay.inbox
                         with inbox_lock:
                             for other in inboxes.values():
-                                if other.account==aid:other.closed.set()
+                                # A different thread can still deliver a late file.
+                                if other.account==aid and (not other.delivery or
+                                        (other.thread and other.thread==listener.thread)):
+                                    other.closed.set()
                             inboxes[listener.token]=listener
                         passive.append(listener)
                         yield Activity(api.engine,closed=True,inbox=listener.token)
@@ -1323,6 +1404,7 @@ class Turn:
         self.receipt = Receipt()
         self.next_receipt = 0
         self.key = ''
+        self.thread_id = ''
         self.delivery_stopped = False
         self.relay = _chat_relay.get()
         self.confirmed = self.relay.confirmed if self.relay else None
@@ -1454,6 +1536,37 @@ class Turn:
         return Revision(suffix(old, full), full)
 
 
+def restore_thread(engine, original, stop):
+    """The upstream chat entry resets the page before every worker. Reopen
+    only a verified conversation of the same account, before sending once."""
+    thread=getattr(original,'previous_thread','')
+    if not thread or getattr(original,'owner',None)!=engine.current_acc_id:
+        return
+    if not re.fullmatch(r'[a-zA-Z0-9_-]{1,160}',thread) or thread=='new':
+        raise ValueError('原对话标识无效，未发送消息。')
+    target='https://muse.ai/thread/'+thread
+    page=engine.page
+    key=message_key(original.previous_send)
+    # A verified thread can also end in a file-only message.
+    check='location.origin+location.pathname==='+json.dumps(target)+' && !!document.querySelector("textarea")'
+    if key:
+        check+=' && !!'+TURN_USERS+'('+json.dumps([dict(caption=key)])+')'
+    else:
+        check+=' && !!document.querySelector(".hatch-chat-groupable-bubble,[data-testid^=hatch-chat-attachment]")'
+    if not page.js(check,timeout=2):
+        page.send('Page.navigate',{'url':target})
+    deadline=time.monotonic()+25
+    while time.monotonic()<deadline and not stop.is_set():
+        try:
+            if page.js(check,timeout=2) and engine._wait_ws_ready(page,timeout=2) and page.js(check,timeout=2):
+                return
+        except Exception:
+            pass  # Chromium replaces the execution context during navigation.
+        stop.wait(.2)
+    if not stop.is_set():
+        raise RuntimeError('未能核对原 Muse 会话，消息未发送。请检查原对话后重试。')
+
+
 def install(api):
     engine = api.engine
     if getattr(engine, '_mv_replies', False):
@@ -1462,6 +1575,10 @@ def install(api):
     channels={}
     inboxes={}
     media={}
+
+    @api.app.post('/studio-chat/recovered',include_in_schema=False)
+    def recovered(body:LateReceipt,_=Depends(api.auth)):
+        return read_delivery(api.CFG.media_dir,body)
 
     @api.app.post('/studio-chat/inbox',include_in_schema=False)
     def read_inbox(body:InboxRequest,_=Depends(api.auth)):
@@ -1499,9 +1616,12 @@ def install(api):
         # expose the tagged prompt or local paths on the public OpenAI API.
         prompt=NativePrompt(caption,body.files) if body.files else ContextPrompt(caption)
         prompt.listen=True
+        prompt.delivery_id=body.delivery_id
         prompt.preferred_account=body.previous_account
         if body.previous_account and not body.detached:
             prompt.owner=body.previous_account
+            prompt.previous_thread=body.previous_thread
+            prompt.previous_send=body.previous_send
             prompt.current=current
             prompt.choice_reply=bool(body.choice_reply and current and len(req.messages)>1)
         return await api.chat_completions(req.model_copy(update={'messages':[], 'prompt':prompt}))
@@ -1537,10 +1657,15 @@ def install(api):
     @api.app.post('/studio-chat/{key}/stop',include_in_schema=False)
     def cancel(key:str, _=Depends(api.auth)):
         channel=channels.get(key)
-        if channel:
+        if not channel:return {'requested':False}
+        with channel.lock:
+            if channel.closed:return {'requested':False}
             channel.cancelled=True
-            channel.stop.set()
-        return {'requested':bool(channel)}
+            channel.closed=True
+            # The page owner clicks Stop, then transfers to a read-only inbox.
+            # Media/legacy senders still use their original cancellation event.
+            if not channel.native_live:channel.stop.set()
+            return {'requested':True,'listening':channel.native_live}
     engine._POLL_CHAT_JS = clean_probe(engine._POLL_CHAT_JS)
     pace, chunk = api._pace_text, api._chat_chunk
 
@@ -1555,6 +1680,7 @@ def install(api):
             turn.channel=Channel(stop_event)
             channels[turn.channel.key]=turn.channel
         started=False
+        stop_clicked=False
         held=False
         try:
             if isinstance(prompt,NativePrompt):
@@ -1563,9 +1689,12 @@ def install(api):
                 yield Activity(self,'正在上传原件')
             native=bool(turn.relay and getattr(turn.relay.original,'listen',False) and turn.channel)
             turn.native_mode=native
+            if native:
+                restore_thread(self,turn.relay.original,stop_event)
+                if stop_event.is_set():return
             events=native_events(turn,prompt,stop_event) if native else original(turn,prompt,timeout,stop_event)
             for event in events:
-                if native and isinstance(event,Activity):
+                if native and isinstance(event,(Activity,Revision)):
                     yield event
                     continue
                 if not started:
@@ -1591,6 +1720,23 @@ def install(api):
                         yield Revision(turn.current,turn.out)
                     else:
                         yield piece
+            if native and turn.channel.cancelled:
+                # A fast stop can precede the first periodic DOM scan. Click
+                # Stop first, then capture the confirmed conversation binding.
+                turn.monitor.finish(True)
+                stop_clicked=True
+                if not turn.thread_id:
+                    try:
+                        last=reply_snapshot(self.page,[turn.key,*turn.posted],moods_only=True)
+                        turn.thread_id=(last or {}).get('thread','')
+                    except Exception:
+                        pass
+                turn.relay.inbox=Inbox(turn,None,turn.videos)
+                delivery_id=getattr(turn.relay.original,'delivery_id','')
+                if delivery_id and self.current_acc_id:
+                    turn.relay.inbox.delivery=LateReceipt(account=self.current_acc_id,delivery_id=delivery_id)
+                yield Activity(self,stopped=True,closed=True,thread=turn.thread_id)
+                return
             if started and not (stop_event and stop_event.is_set()):
                 if native:yield Activity(self,collecting=True)
                 if turn.channel:
@@ -1635,7 +1781,7 @@ def install(api):
                     turn.relay.capture(turn.channel)
                 turn.channel.cleanup()
             # Losing an SSE connection is not a request to cancel Muse's work.
-            turn.monitor.finish(bool(turn.channel and turn.channel.cancelled))
+            if not stop_clicked:turn.monitor.finish(bool(turn.channel and turn.channel.cancelled))
         if not started or (stop_event and stop_event.is_set()):
             return
         limited=bool(turn.relay and (held or quota_notice(turn.out)))
@@ -1681,6 +1827,7 @@ def install(api):
             if snapshot is not None:
                 turn.moods=message_moods(snapshot,turn.channel.posted_keys)
             yield Activity(self,closed=True,bubbles=(snapshot or {}).get('texts',[]),moods=turn.moods,
+                           thread=(snapshot or {}).get('thread') or turn.thread_id,
                            layout=turn.videos.layout(snapshot,turn.channel.posted_keys))
             for video in turn.videos.collect(turn,cards,stopped):
                 yield Activity(self,'视频已取回',closed=True,video=video,layout=turn.videos.layout(snapshot,turn.channel.posted_keys))
