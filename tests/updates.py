@@ -8,7 +8,7 @@ import io,json,hashlib,zipfile
 
 
 def verify(desktop):
-    names=u.SHARED+(() if desktop else u.SOURCE)+('requirements.txt',)
+    names=u.SHARED+('requirements.txt',)
     sha='a'*40
     sha_by_file=[]
     contents={}
@@ -28,9 +28,9 @@ def verify(desktop):
         if '/git/trees/' in url:return json.dumps(dict(tree=sha_by_file))
         return buf.getvalue()
     with patch.object(u,'read',fetch):
-        files=u.download('v3.0.0',desktop)
+        files=u.download('v3.0.0')
         sha_by_file[0]['sha']='0'*40
-        try:u.download('v3.0.0',desktop)
+        try:u.download('v3.0.0')
         except ValueError:pass
         else:raise AssertionError('modified archive accepted')
     asset=io.BytesIO()
@@ -44,9 +44,9 @@ def verify(desktop):
     with patch.object(u,'read',limited),patch.object(u.urllib.request,'urlopen') as request:
         link=request.return_value.__enter__.return_value
         link.geturl.return_value=u.RELEASES+'/tag/v3.0.0'
-        assert u.latest()['available'] and u.download('v3.0.0',desktop)==files
+        assert u.latest()['available'] and u.download('v3.0.0')==files
         digest='0'*64
-        try:u.download('v3.0.0',desktop)
+        try:u.download('v3.0.0')
         except ValueError:pass
         else:raise AssertionError('altered release asset accepted')
         link.geturl.return_value='https://example.org/tag/v3.0.0'
@@ -73,6 +73,22 @@ def verify(desktop):
             except OSError:pass
             else:raise AssertionError('no rollback')
         assert all((root/n).read_bytes()==b'old' for n in names[:-1])
+        short=files.copy()
+        del short['host.py']
+        for invalid in (short, {**files,'requirements.txt':b'incompatible'}):
+            try:u.install(root,state,invalid,desktop)
+            except ValueError:pass
+            else:raise AssertionError('invalid update accepted')
+        def corrupt(a,b):
+            replace(a,b)
+            if Path(b)==root/'host.py' and not Path(a).parent.name.startswith('mv-backup-'):
+                Path(b).write_bytes(b'drift')
+        with patch.object(u.os,'replace',corrupt):
+            try:u.install(root,state,files.copy(),desktop)
+            except ValueError:pass
+            else:raise AssertionError('post-install corruption accepted')
+        assert all((root/n).read_bytes()==b'old' for n in names[:-1])
+        assert not (state/'mv-restart').exists()
         backup=u.install(root,state,files.copy(),desktop)
         assert (state/backup/'random_prompt.py').read_bytes()==b'old'
         assert sentinel.read_bytes()==b'frozen'

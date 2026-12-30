@@ -5,7 +5,7 @@
 <h1 align="center">MuseVideo2API</h1>
 <p align="center"><strong>在浏览器里编排参考素材、生成短片，也能用本机 API 把同一套流程接入脚本。</strong></p>
 <p align="center">
-  <a href="https://github.com/yehaiya520/MuseVideo2API/releases/latest">最新发布</a> ·
+  <a href="https://github.com/yehaiya520/MuseVideo2API/archive/refs/heads/main.zip">下载源码</a> ·
   <a href="#快速开始">快速开始</a> ·
   <a href="docs/API.md">API 示例</a> ·
   <a href="docs/GUIDE.md">使用手册</a> ·
@@ -21,10 +21,16 @@
 >
 > [开发计划](docs/NATIVE_PLAN.md) · [验收标准](docs/NATIVE_ACCEPTANCE.md) · [2.5.0 核验报告](docs/NATIVE_RESULTS.md)
 
+## 一套源码，两种启动方式
+
+从 2.6.0 起，源码启动和桌面快捷方式共用相同的八个页面、后台入口、会话处理和更新清单。GitHub 只分发源码。首次运行后，直接使用桌面快捷方式即可。已安装的旧桌面版请参阅[迁移与校验](docs/GUIDE.md#旧桌面版迁移)。
+
+两份独立安装各自保留本机数据。核对版本时，可以检查 21 个共享文件的 SHA-256，详见[统一部署与验收](docs/UNIFIED.md)。
+
 ## 快速开始
 
 1. 安装 [Python 3.12 x64](https://www.python.org/downloads/windows/)，保留 Python Launcher。准备好 Chrome 或 Edge。
-2. [打开正式发布页下载源码 ZIP](https://github.com/yehaiya520/MuseVideo2API/releases/latest)，解压到可写的短路径，例如 `D:\Apps\MuseVideo2API`。
+2. [下载主分支源码 ZIP](https://github.com/yehaiya520/MuseVideo2API/archive/refs/heads/main.zip)，解压到可写的短路径，例如 `D:\Apps\MuseVideo2API`。
 3. 双击 **Start.cmd**。首次启动会创建独立环境、安装依赖、校验生成服务，并自动打开工作台。以后可从桌面快捷方式启动。
 4. 打开 **账号导入**，按页面指引连接自己的 Muse 账号。回到 **创作工作台**，点击「试试示例」，选 5 秒并生成。
 

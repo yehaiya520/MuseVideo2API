@@ -20,3 +20,17 @@ ticket.sha256
 *.lnk
 Thumbs.db
 .DS_Store
+
+# Only distribute source. Keep local builds and desktop state out of Git.
+*.msi
+*.msix
+*.7z
+*.dll
+*.sqlite*
+*.db
+backend/
+runtime/
+dist/
+build/
+mv-backup-*/
+mv-restart

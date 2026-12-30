@@ -9,7 +9,6 @@ import shutil
 import sys
 import tempfile
 import threading
-import time
 import urllib.error
 import urllib.request
 import zipfile
@@ -18,14 +17,16 @@ from pathlib import Path
 from fastapi import Depends, HTTPException, Request
 from fastapi.responses import JSONResponse
 
-VERSION = "2.5.0"
+VERSION = "2.6.0"
 SLUG = "yehaiya520/MuseVideo2API"
 API = "https://api.github.com/repos/" + SLUG
 RELEASES = "https://github.com/" + SLUG + "/releases"
+# Legacy desktop installs have no requirements.txt. Pin their supported baseline too.
+DEPENDENCIES_SHA256 = "c8944f9309bc34768b3722a24e3d4ba1cbbb1b35eae6462b7fff2d161b04bdf1"
 SHARED = ("studio_update.py", "random_prompt.py", "chat_documents.py", "continuation.py", "reply_stream.py", "reply_widgets.py", "delivery.py", "public/conversation.css",
           "public/conversation.js", "public/mark.ico", "public/mark.svg", "public/nailong.png", "public/nailong-work.png",
-          "public/studio.js", "public/studio.css", "public/landscape.js", "public/upgrade.js")
-SOURCE = ("public/atelier.css", "public/index.html", "public/navigation.js", "host.py")
+          "public/studio.js", "public/studio.css", "public/landscape.js", "public/upgrade.js",
+          "public/atelier.css", "public/index.html", "public/navigation.js", "host.py")
 
 
 def read(url, limit=2_000_000):
@@ -74,7 +75,7 @@ def release_asset(tag):
     return data
 
 
-def download(tag, desktop):
+def download(tag):
     version(tag)
     expected = None
     try:
@@ -92,7 +93,7 @@ def download(tag, desktop):
         prefix = sha
     files = {}
     with zipfile.ZipFile(io.BytesIO(data)) as archive:
-        for name in SHARED + (() if desktop else SOURCE) + ("requirements.txt",):
+        for name in SHARED + ("requirements.txt",):
             entry = archive.getinfo("MuseVideo2API-" + prefix + "/" + name)
             if not 0 < entry.file_size <= 4_000_000:
                 raise ValueError("文件大小异常")
@@ -109,11 +110,13 @@ def download(tag, desktop):
 
 
 def install(root, state, files, desktop):
-    deps = files.pop("requirements.txt")
-    if not desktop and deps.splitlines() != (root / "requirements.txt").read_bytes().splitlines():
-        raise ValueError("依赖发生变化，请通过新版安装包更新")
-    if set(files) != set(SHARED + (() if desktop else SOURCE)):
+    if set(files) != {*SHARED, "requirements.txt"}:
         raise ValueError("文件清单不匹配")
+    deps = files["requirements.txt"]
+    if (hashlib.sha256(deps.replace(b"\r\n", b"\n")).hexdigest() != DEPENDENCIES_SHA256
+            or (not desktop and deps.splitlines() != (root / "requirements.txt").read_bytes().splitlines())):
+        raise ValueError("依赖发生变化，请通过新版源码更新")
+    files = {name: files[name] for name in SHARED}
     backup = Path(tempfile.mkdtemp(prefix="mv-backup-", dir=state))
     with tempfile.TemporaryDirectory(dir=state) as work:
         changed = []
@@ -129,6 +132,9 @@ def install(root, state, files, desktop):
             for name in files:
                 os.replace(Path(work) / name, root / name)
                 changed.append(name)
+            for name, data in files.items():
+                if hashlib.sha256((root / name).read_bytes()).digest() != hashlib.sha256(data).digest():
+                    raise ValueError("安装后校验失败")
             (state / "mv-restart").write_text(backup.name, encoding="ascii")
         except Exception:
             for name in reversed(changed):
@@ -173,7 +179,7 @@ def attach_updates(app, upstream, auth, root, state, address, desktop=False):
 
     def active():
         return upstream.GEN_LOCK.locked() or any(
-            t.get("status") in ("queued", "processing", "running", "in_progress")
+            t.get("status") in ("queued", "pending", "processing", "running", "in_progress")
             for t in upstream.store.list_tasks(limit=sys.maxsize))
 
     def working():
@@ -242,23 +248,29 @@ def attach_updates(app, upstream, auth, root, state, address, desktop=False):
             info = latest()
             if not info["available"] or tag != info["tag"]:
                 raise HTTPException(409, "版本已变化，请重新检查。")
-            if active():
+            server = getattr(app.state, "studio_server", None)
+            if server is None:
+                raise HTTPException(409, "请通过工作台启动器打开后更新。")
+            if working():
                 raise HTTPException(409, "请等待任务结束后更新。")
-            files = download(tag, desktop)
-            if active():
+            files = download(tag)
+            # This POST owns one writer slot. Exclude other writers before replacing files.
+            with gate["guard"]:
+                if gate["writers"] != 1:
+                    raise HTTPException(409, "正在处理其他请求，请稍后再更新。")
+                gate["closing"] = True
+            if working():
                 raise HTTPException(409, "检测到新任务，已暂停更新。")
             backup = install(root, state, files, desktop)
         except Exception as exc:
+            with gate["guard"]:
+                gate["closing"] = False
             lock.release()
             if isinstance(exc, HTTPException):
                 raise
             raise HTTPException(502, "工作台更新失败，未切换版本。请核对发布包和网络。") from exc
 
-        def restart():
-            time.sleep(1)
-            while active():
-                time.sleep(2)
-            os._exit(0)
-
-        threading.Thread(target=restart, daemon=True).start()
+        if server.config.timeout_graceful_shutdown is None:
+            server.config.timeout_graceful_shutdown = 5
+        server.should_exit = True
         return {"backup": backup, "tag": tag}

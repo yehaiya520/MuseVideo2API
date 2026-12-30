@@ -7,7 +7,6 @@ from playwright.sync_api import sync_playwright, expect
 
 
 def run(root):
-    desktop=(root/'public/operations.js').is_file()
     first,second,third='11110abc09fe','22220abc09fe','3333fedc3210'
     before,middle='aabb00000001','aabb00000003'
     accounts=[dict(id=k,label=name,enabled=True,essential_ok=True)
@@ -44,7 +43,7 @@ def run(root):
             return route.fulfill(status=204)
         route.fulfill(json=dict(accounts=accounts,tasks=tasks,media=[],config={},paths={}))
     with sync_playwright() as pw:
-        browser=pw.chromium.launch(channel='msedge' if desktop else 'chrome',headless=True)
+        browser=pw.chromium.launch(channel='msedge',headless=True)
         context=browser.new_context(viewport=dict(width=1460,height=930))
         context.route('**/*',serve)
         def page(tab):
@@ -68,26 +67,22 @@ def run(root):
         pool=page('pool')
         pool.on('dialog',lambda dialog:dialog.accept('创作组') if dialog.type=='prompt' else dialog.accept())
         def row(aid):
-            return pool.locator('#poolBody tr' if desktop else '#users article').filter(has_text=aid)
+            return pool.locator('#poolBody tr').filter(has_text=aid)
         def action(aid,name):
-            if desktop:
-                row(aid).locator('.more-trigger').click()
+            row(aid).locator('.more-trigger').click()
             row(aid).get_by_text(name,exact=True).click()
         def position(aid,n):
-            if desktop:
-                expect(row(aid).locator('.mv-position')).to_have_text(str(n))
-            else:
-                expect(row(aid)).to_contain_text('账号('+str(n)+')')
+            expect(row(aid).locator('.mv-position')).to_have_text(str(n))
         position(first,2)
         pool.fill('#findAccount',first)
-        expect(pool.locator('#poolBody tr' if desktop else '#users article')).to_have_count(1)
+        expect(pool.locator('#poolBody tr')).to_have_count(1)
         position(first,2)
         pool.fill('#findAccount','')
         position(second,4)
         action(first,'改名')
         expect(owner).to_contain_text('账号(2) · 创作组 · '+first)
         expect(p.locator('.mc-summary h2')).to_contain_text('已分配账号(2)')
-        remove='删除' if desktop else '移除'
+        remove='删除'
         action(middle,remove)
         position(second,3)
         expect(p.locator('.mc-steps')).to_contain_text('切换账号(3) · 创作组 · '+second)
@@ -97,7 +92,7 @@ def run(root):
         expect(owner).to_contain_text('账号(1) · 创作组 · '+first)
         expect(p.locator('.mc-summary h2')).to_contain_text('已分配账号(1)')
         pool.click('[data-t=tasks]')
-        expect(pool.locator('#taskBody' if desktop else '#jobRows')).to_contain_text('账号(2) · 创作组 · '+second)
+        expect(pool.locator('#taskBody')).to_contain_text('账号(2) · 创作组 · '+second)
         pool.close()
         p.set_viewport_size(dict(width=390,height=780))
         expect(p.locator('.mc-detail-head time')).to_contain_text('账号(1) · 创作组 · '+first)

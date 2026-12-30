@@ -66,7 +66,7 @@ function mvTaskState(status){
    case 'error':case 'failed':return 'failed';
    case 'cancelled':case 'canceled':return 'cancelled';
    case 'running':case 'in_progress':case 'processing':return 'processing';
-   case 'queued':return 'queued';
+   case 'pending':case 'queued':return 'queued';
    default:return 'unknown'
  }
 }

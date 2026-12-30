@@ -54,18 +54,19 @@ def run():
             for name in ('chat','pool','cookie','tasks','media','settings','docs','studio'):
                 if w<=850:p.click('#navToggle')
                 p.click('[data-t='+name+']')
-                assert p.is_visible('#'+('studioMain' if name=='studio' else name))
+                assert p.is_visible('#'+('studioMain' if name=='studio' else 'tab-'+name))
                 assert p.evaluate('document.body.scrollWidth')<=w,(name,w)
         p.set_viewport_size({'width':1440,'height':884})
         p.click('[data-t=tasks]')
-        p.wait_for_selector('#jobRows article')
+        p.wait_for_selector('#taskBody tr')
         for status,count in [('processing',2),('completed',2),('failed',1),('cancelled',1),('queued',1)]:
-            p.select_option('#filterTask',status)
-            assert p.locator('#jobRows article').count()==count
+            p.select_option('#taskStatusFilter',status)
+            assert p.locator('#taskBody tr').count()==count
             if status in ('queued','processing'):
-                assert '删除记录' not in p.inner_text('#jobRows')
+                assert not p.locator('#taskBody [data-task-id]').count()
         p.click('[data-t=settings]')
-        p.locator('#preferences').evaluate('e=>e.requestSubmit()')
+        p.click('#savePref')
+        assert p.evaluate("JSON.parse(localStorage['mv.preferences']).time===0")
         p.click('[data-t=studio]')
         # Hold a task response until another dialog has already opened.
         p.evaluate('''()=>{

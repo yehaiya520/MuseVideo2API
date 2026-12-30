@@ -8,6 +8,7 @@ import tempfile
 import threading
 import time
 from types import SimpleNamespace
+from unittest.mock import patch
 from urllib.parse import urlsplit
 
 from fastapi import FastAPI, HTTPException, Request
@@ -185,6 +186,33 @@ def run(capture=None):
                 p.get_by_text('运行中',exact=True).wait_for()
                 assert len(sends)==2 and not errors,errors
                 b.close()
+            # A task arriving during a release download must keep the old server alive.
+            offered = {"available":True, "tag":"v3.0.0"}
+            update_url = base+"/studio-update?tag=v3.0.0"
+            def update():
+                return client.post(update_url, headers=headers, timeout=5)
+            def during_download(tag):
+                tasks.append({"status":"pending"})
+                return {}
+            with patch.object(studio_update,"latest",return_value=offered), \
+                 patch.object(studio_update,"download",side_effect=during_download), \
+                 patch.object(studio_update,"install") as install:
+                assert update().status_code == 409 and not install.called
+                assert not status()["restarting"]
+                tasks.clear()
+            def installed(*args):
+                marker.write_text("test-upgrade")
+                return "test-backup"
+            with patch.object(studio_update,"latest",return_value=offered), \
+                 patch.object(studio_update,"download",return_value={}), \
+                 patch.object(studio_update,"install",side_effect=installed):
+                previous = status()["instance"]
+                assert update().json()["backup"] == "test-backup"
+                for _ in range(100):
+                    if len(servers) == 4 and servers[-1].started:
+                        break
+                    time.sleep(.05)
+                assert status()["instance"] != previous
         finally:
             done.set()
             release.set()
