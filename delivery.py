@@ -15,12 +15,18 @@ WEEKLY = (r"(?:你|您)?已(?:经)?达(?:到)?(?:了)?(?:本周|每周|近\s*7\s
           r"(?:近|最近|过去)\s*7\s*天的?视频生成(?:次数|额度|配额)\s*已(?:经)?(?:用完|耗尽|用尽)")
 # Muse renders the receipt beside the user bubble, inside group/msg. Never
 # scan a page tail: another user bubble may already have its own answer.
-# An attachment-only send has a group but no text bubble on Muse.
-# Count only user media groups, outside assistant messages and side panels.
-FILE_GROUPS = r"""[...document.querySelectorAll('[class~="group/msg"]')].filter(g=>
- !g.closest('form,aside,nav,dialog,[role=dialog],[hidden],[aria-hidden=true],[data-testid^=hatch-status-panel]')&&
- !g.querySelector('div.hatch-chat-groupable-bubble[class*=chat-user-bubble],[data-message-author-role],[class*=hatch-agent-bubble-bg]')&&
- g.querySelector('img,video,audio,[data-testid*=attachment],[data-testid*=file-card]'))"""
+# Muse can mount an audio transcript (initially "[Voice note]") inside
+# the same upload after posting it. Keep the file ordinal stable and use
+# the actual user bubble when present, so it counts as exactly one send.
+FILE_GROUPS = r"""[...document.querySelectorAll('[class~="group/msg"]')].flatMap(g=>{
+ if(g.closest('form,aside,nav,dialog,[role=dialog],[hidden],[aria-hidden=true],[data-testid^=hatch-status-panel],[data-testid^=hatch-side-chats]'))return [];
+ const text=g.querySelector('.hatch-chat-groupable-bubble[class*=chat-user-bubble],.hatch-chat-groupable-bubble[class*=hatch-user-bubble-bg],[data-message-author-role=user]');
+ if(!text&&g.querySelector('[data-message-author-role=assistant],[class*=hatch-agent-bubble-bg]'))return [];
+ // An unlabelled player wrapper alone cannot establish a user send.
+ if(!text&&!g.matches('.ms-auto,.items-end')&&g.querySelector('[data-hatch-video-wrapper]'))return [];
+ if(!g.querySelector('img,video,audio,[data-testid*=attachment],[data-testid*=file-card],[data-pel-click="chat_audio_overflow_open"]'))return [];
+ return [text||g]
+})"""
 # Muse may prepend an audio transcript separated by two or more line
 # breaks. Only compare complete paragraph boundaries, never substrings.
 CAPTION_MATCH = r"""((body,key)=>{
@@ -39,9 +45,8 @@ RECEIPTS = r"""(function(keys){
  const agent='.hatch-chat-groupable-bubble[class*=hatch-agent-bubble-bg],[data-message-author-role=assistant]';
  const nodes=[...document.querySelectorAll(user+','+agent)].filter(n=>visible(n)&&
    !(n.matches(agent)&&n.closest('[class~="group/msg"]')?.querySelector(user)));
- const groups=keys.some(k=>typeof k==='object'&&k)?__FILE_GROUPS__:[];
- const uploads=keys.map(k=>groups[k?.attachment]).filter(visible);
- const users=nodes.filter(n=>n.matches(user)).concat(uploads)
+ const groups=__FILE_GROUPS__;
+ const users=[...new Set([...nodes.filter(n=>n.matches(user)),...groups.filter(visible)])]
     .sort((a,b)=>a===b?0:(a.compareDocumentPosition(b)&4)?-1:1);
  const sending=/^(?:仍在发送中?|正在发送中?|发送中|still sending|sending)$/i;
  const uncertain=/^(?:未确认送达|尚未确认送达|送达未确认|delivery not confirmed|delivery unconfirmed)$/i;

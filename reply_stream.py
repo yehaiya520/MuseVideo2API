@@ -39,9 +39,11 @@ function bodyText(b) {
 }
 var nonEmpty = bs.map(bodyText).filter(Boolean);
 var txt = nonEmpty.length ? nonEmpty[nonEmpty.length-1] : '';
-const lastUser=[...document.querySelectorAll('div.hatch-chat-groupable-bubble[class*=chat-user-bubble], [class~="group/msg"]:has(img,video,audio,[data-testid*=attachment])')].filter(e=>
- !e.closest('aside,nav,dialog,[role=dialog],form,[data-testid^=hatch-status-panel]')&&
- !e.querySelector('[class*=hatch-agent-bubble-bg]')).pop();
+const lastUser=[...document.querySelectorAll('.hatch-chat-groupable-bubble[class*=chat-user-bubble],.hatch-chat-groupable-bubble[class*=hatch-user-bubble-bg],[data-message-author-role=user]'),...__FILES__]
+ .filter(e=>!e.closest('aside,nav,dialog,[role=dialog],form,[hidden],[aria-hidden=true],[data-testid^=hatch-status-panel],[data-testid^=hatch-side-chats]'))
+ .sort((a,b)=>a===b?0:(a.compareDocumentPosition(b)&4)?-1:1).at(-1);
+// A previous assistant bubble can remain mounted until the new reply starts.
+if(lastUser&&!bs.some(b=>(lastUser.compareDocumentPosition(b)&4)&&bodyText(b)))txt='';
 if(lastUser && (!bs.length || !(lastUser.compareDocumentPosition(bs.at(-1))&4) || !bodyText(bs.at(-1)))){
   const widgets=document.querySelectorAll('[data-testid="hatch-chat-attachment-presentation-file"],[data-testid="hatch-chat-attachment-presentation-audio"],div[class*=hatch-agent-bubble-bg] button[aria-disabled],div[class*=hatch-agent-bubble-bg][role=button] img');
   if([...widgets].some(w=>(lastUser.compareDocumentPosition(w)&4)&&!lastUser.contains(w)&&
@@ -56,7 +58,7 @@ if(lastUser && (!bs.length || !(lastUser.compareDocumentPosition(bs.at(-1))&4) |
 def clean_probe(js):
     before, start, rest = js.partition('var nonEmpty=')
     _, end, after = rest.partition('var stop=')
-    return before + CLEAN + end + after if start and end else js
+    return before + CLEAN.replace("__FILES__",FILE_GROUPS) + end + after if start and end else js
 
 
 class Widgets(str):
@@ -68,7 +70,8 @@ class Widgets(str):
 
 # Match the complete user sequence for this worker, including the original
 # request before any follow-ups. Never collect avatar, sidebar or upload videos.
-CHAT_VIDEO = r"""((keys,all=false)=>{
+CHAT_VIDEO = r"""((keys,all=false,thread='')=>{
+ if(thread&&(location.origin!=='https://muse.ai'||location.pathname!=='/thread/'+thread))return null;
  const user='.hatch-chat-groupable-bubble[class*=chat-user-bubble],.hatch-chat-groupable-bubble[class*=hatch-user-bubble-bg],[data-message-author-role=user]';
  const outside='aside,nav,form,dialog,[role=dialog],[hidden],[aria-hidden=true],[class*="group/status-avatar"],[data-testid^=hatch-status-panel],[data-testid^=hatch-side-chats]';
  const users=__USERS__(keys);
@@ -103,7 +106,8 @@ def chat_card(turn):
 def chat_cards(turn):
     try:
         keys=[turn.key,*turn.posted]
-        cards=turn.engine.page.js(CHAT_VIDEO+'('+json.dumps(keys)+',true)',timeout=2)
+        thread=getattr(turn,'thread_id','')
+        cards=turn.engine.page.js(CHAT_VIDEO+'('+json.dumps(keys)+',true,'+json.dumps(thread)+')',timeout=2)
         if isinstance(cards,list):
             return [c for c in cards if isinstance(c,dict) and (c.get('src') or c.get('poster'))]
     except Exception:
@@ -447,12 +451,12 @@ class Channel:
                 actual=page.js("""(()=>{const list=document.querySelectorAll('div.hatch-chat-groupable-bubble[class*=chat-user-bubble]');
                   const last=list[list.length-1];return [list.length,last?.innerText.trim()||'']})()""")
                 key=None
-                if isinstance(actual,list) and actual[0]>previous and ''.join(msg.text.split()) in ''.join(actual[1].split()):
+                if isinstance(groups,int) and page.js(group_count)>groups:
+                    key={'attachment':groups}
+                elif msg.text.strip() and isinstance(actual,list) and actual[0]>previous and ''.join(msg.text.split()) in ''.join(actual[1].split()):
                     key=message_key(msg.text)
                     if msg.id in self.uploads:
-                        key={'caption':key} if key else message_key(actual[1])
-                elif isinstance(groups,int) and page.js(group_count)>groups:
-                    key={'attachment':groups}
+                        key={'caption':key}
                 if key is not None:
                     ack['state']='posted'
                     self.last_posted_key=self.posted_keys[msg.id]=key
@@ -724,7 +728,7 @@ REPLY_SNAPSHOT = (r"""((keys,moodsOnly=false)=>{
  });
  const thread=location.origin==='https://muse.ai'&&location.pathname.match(/^\/thread\/([a-zA-Z0-9_-]{1,160})$/);
  const binding=thread&&thread[1]!=='new'?{thread:thread[1],lastUser:
-   keys.at(-1)?.attachment!=null?null:users.at(-1).innerText}:{};
+   keys.at(-1)?.attachment!=null&&users.at(-1).matches('[class~="group/msg"]')?null:users.at(-1).innerText}:{};
  const reactions=moods.some(Boolean)?moods:[];
  if(moodsOnly)return {...binding,moods:reactions};
  const user='[data-message-author-role=user],[class*=chat-user-bubble],[class*=hatch-user-bubble-bg]';
@@ -1064,6 +1068,7 @@ class Inbox:
             items=collect(turn.engine,self.closed,'',self.keys)
             if items:change['widgets']=items
             else:snapshot['widgets']=previous.get('widgets')
+        turn.thread_id=self.thread
         for video in self.videos.collect(turn,chat_cards(turn),self.closed.is_set):
             change.setdefault('videos',list(self.update.get('videos',[]))).append(video)
             self.files.append(video)
@@ -1137,7 +1142,12 @@ def native_events(turn,prompt,stop):
             continue
         now=time.monotonic()
         current=(turn.observed,turn.snapshot)
-        if current==turn.base:
+        # The global last assistant text can still belong to the handoff
+        # while Muse mounts the upload or adds a transcript. For captionless
+        # uploads publish only the snapshot scoped to the ordered sends.
+        sends=[turn.key,*(turn.posted if isinstance(turn.posted,list) else ())]
+        scoped=any(isinstance(k,dict) and 'attachment' in k for k in sends)
+        if scoped or current==turn.base:
             turn.snapshot=''
         if current!=previous or turn.native_busy:
             steady=None
@@ -1154,10 +1164,12 @@ def native_events(turn,prompt,stop):
         waiting=not turn.native_busy and not (turn.out or turn.snapshot=='\u2063')
         if now>=check_media or (isinstance(turn.posted,list) and len(turn.posted)!=posted):
             posted=len(turn.posted) if isinstance(turn.posted,list) else 0
-            check_media=now+(1 if waiting else 1.5)
+            check_media=now+(.5 if scoped else 1 if waiting else 1.5)
             try:
-                snapshot=reply_snapshot(turn.engine.page,[turn.key,*turn.posted],moods_only=not waiting and not turn.out and not posted)
+                snapshot=reply_snapshot(turn.engine.page,sends,moods_only=not scoped and not waiting and not turn.out and not posted)
             except Exception:
+                snapshot=None
+            if snapshot and turn.thread_id and snapshot.get('thread',turn.thread_id)!=turn.thread_id:
                 snapshot=None
             if snapshot is not None:
                 if snapshot.get('thread') and not turn.thread_id:
@@ -1166,9 +1178,15 @@ def native_events(turn,prompt,stop):
                 # Preserve real bubble boundaries while the user can still
                 # interrupt. Only reconcile a probe ending in the current reply.
                 texts=snapshot.get('texts')
-                if texts and snapshot.get('layout') and turn.out:
+                if texts and snapshot.get('layout') and (scoped or turn.out):
                     full='\n\n'.join(texts)
-                    if full!=turn.out and texts[-1]==turn.current and len(texts)>1:
+                    if scoped and full!=turn.out:
+                        old=turn.out
+                        turn.out=full
+                        turn.current=texts[-1]
+                        steady=None
+                        yield Revision(full[len(old):] if full.startswith(old) else suffix(old,full),full)
+                    elif full!=turn.out and texts[-1]==turn.current and len(texts)>1:
                         turn.prefix=full[:-len(turn.current)]
                         turn.out=full
                         yield Revision('',full)
@@ -1614,6 +1632,7 @@ LAST_USER = (r"""(()=>{
  const users=[...document.querySelectorAll(user)].filter(e=>!e.closest(outside)&&e.getClientRects().length);
  const last=users.at(-1);
  const file=__FILES__.filter(e=>!e.closest(outside)&&e.getClientRects().length).at(-1);
+ if(file&&file===last)return {file:true,text:last.innerText};
  if(file&&(!last||(last.compareDocumentPosition(file)&4)))return {file:true};
  return last?{text:last.innerText}:null
 })()""".replace('__SELECTORS__',USER_SELECTORS).replace('__FILES__',FILE_GROUPS))
@@ -1935,6 +1954,8 @@ def install(api):
         if native and not stopped():
             try:
                 snapshot=reply_snapshot(self.page,[turn.key,*turn.posted])
+                if snapshot and turn.thread_id and snapshot.get('thread',turn.thread_id)!=turn.thread_id:
+                    snapshot=None
             except Exception:
                 pass
             if snapshot:

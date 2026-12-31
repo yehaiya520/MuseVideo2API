@@ -16,9 +16,8 @@ USER_SELECTORS = r"""
 """
 TURN_USERS = r"""(keys=>{
  __SELECTORS__
- const groups=keys.some(k=>k?.attachment!=null)?__GROUPS__:[];
- const users=[...document.querySelectorAll(user)].filter(e=>!e.closest(outside))
-   .concat(keys.map(k=>groups[k?.attachment]).filter(Boolean))
+ const groups=__GROUPS__;
+ const users=[...new Set([...document.querySelectorAll(user),...groups])].filter(e=>!e.closest(outside))
    .sort((a,b)=>a===b?0:(a.compareDocumentPosition(b)&4)?-1:1).slice(-keys.length);
  if(users.length!==keys.length||!users.every((e,i)=>{
    if(keys[i]?.attachment!=null)return groups[keys[i].attachment]===e;

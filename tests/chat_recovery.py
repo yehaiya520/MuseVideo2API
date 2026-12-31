@@ -19,6 +19,14 @@ def run(root):
         if path=='/v1/media/clip.mp4':return r.fulfill(content_type='video/mp4',body=video)
         if path=='/studio-chat/recovered':
             body=r.request.post_data_json
+            if body['thread']=='uploads':
+                if body['delivery_id'].startswith('1'):
+                    return r.fulfill(json=dict(thread='uploads',bubbles=['收到','完成'],
+                        layout=dict(styles=[[],[]],order=[['text',0],['text',1],['video',0]]),
+                        videos=[dict(filename='clip.mp4',url='/v1/media/clip.mp4',bytes=len(video))]))
+                return r.fulfill(json=dict(thread='uploads',bubbles=['非本轮内容'],
+                    layout=dict(styles=[[]],order=[['text',0]]),
+                    videos=[dict(filename='clip.mp4',url='/v1/media/clip.mp4',bytes=len(video))]))
             assert body['account']=='demo' and body['thread']=='original'
             checks.append(body)
             if len(checks)==1:return r.fulfill(json=dict(thread='wrong',inbox='z'*32))
@@ -86,6 +94,30 @@ def run(root):
             assert len(checks)==2 and not posts and not failures,(len(checks),posts,failures)
             p.reload()
             p.wait_for_selector('.mc [data-act=send]:enabled')
+        # A legacy file-only turn may have replayed the previous turn. A
+        # verified receipt must match both the exact predecessor and suffix.
+        p.evaluate("""async()=>{
+          const db=await new Promise(ok=>{const q=indexedDB.open('mv-main-conversation');q.onsuccess=()=>ok(q.result)});
+          const tx=db.transaction('turns','readwrite'),store=tx.objectStore('turns');
+          const shared={kind:'chat',account:'demo',thread:{account:'demo',id:'uploads'},events:[],params:{},receivedAt:1000};
+          store.put({...shared,time:100,prompt:'开始',attachments:[],answer:'请补传'});
+          const file={...shared,previousTime:100,prompt:'',instruction:'',attachments:[{kind:'audio',name:'声音.wav',
+            file:new File(['RIFF'],'声音.wav',{type:'audio/wav'})}],answer:'请补传\\n\\n收到\\n\\n完成'};
+          store.put({...file,time:101,deliveryId:'11111111-1111-1111-1111-111111111111'});
+          store.put({...file,time:102,deliveryId:'22222222-2222-2222-2222-222222222222'});
+          store.put({...shared,time:103,prompt:'等候附件',attachments:[],answer:'已发出',
+              bubbles:['已发出'],layout:{styles:[[]],order:[['text',0],['video',-1]]}});
+          await new Promise(ok=>tx.oncomplete=ok);db.close()
+        }""")
+        for _ in range(2):
+            p.reload()
+            p.locator('#turn-101-0 video').wait_for(state='attached')
+            p.locator('.mc-task[data-state="正在接收视频"]').wait_for(state='attached')
+            assert p.locator('#turn-101-0 .mc-text').all_inner_texts()==['收到','完成']
+            assert p.locator('#turn-102-0 video').count()==0
+            assert '请补传' in p.locator('#turn-102-0').inner_text()
+            assert '正在接收' in p.locator('#turn-103-0').inner_text()
+            assert not posts and not failures,(posts,failures)
         # Fail storage after the server accepted a task. Tracking must continue.
         p.click('[data-t=studio]')
         p.evaluate("""()=>{

@@ -1598,6 +1598,11 @@
  function hasReply(r){
    return !!(r.answer||r.output||r.nativeAssets?.some(a=>a.kind==='image'&&!a.poster)||r.widgets?.some(w=>w.kind!=='format'))
  }
+ // A negative index is a visible Muse video card whose original is not
+ // available locally yet. Text (including promises of media) is not a card.
+ function pendingVideo(r){
+   return Array.isArray(r?.layout?.order)&&r.layout.order.some(e=>e?.[0]==='video'&&e[1]===-1)
+ }
  function interrupted(r){
    return r?.kind==='chat'&&!r.job&&!!(r.streamLost||r.error==='上次回复已中断，请核对任务记录后再试。')
  }
@@ -1619,7 +1624,7 @@
        if(activeTurn===r||!loaded){continuePolling();return}
        if(data.closed||data.account!==r.account||!rows.includes(r)){
          stopInbox(r.time);
-         if(rows.includes(r)&&r.thread&&/^(进行中|In progress)$/i.test(r.nativeState)){
+         if(rows.includes(r)&&r.thread&&(pendingVideo(r)||/^(进行中|In progress)$/i.test(r.nativeState))){
            r.streamLost=true;
            r.localNotice='接收已断开，任务状态待核对。';
            document.getElementById('turn-'+r.time+'-0')?.replaceWith(render(r));
@@ -2041,11 +2046,12 @@
    const blocked=/^(已屏蔽|Blocked)$/i.test(official);
    const officialFailure=/^(未完成|已取消|失败|Failed|Cancelled)$/i.test(official);
    const failed=officialFailure||(!officialRunning&&!officialDone&&!!((r?.error&&!paused)||r?.undelivered||t?.error||['failed','cancelled'].includes(mvTaskState(t?.status))));
-   const done=!blocked&&!failed&&!officialRunning&&!!(officialDone||!lost&&(r?.receivedAt||r?.answer||
+   const receiving=pendingVideo(r)&&!lost&&!blocked&&!failed&&!r.stopped;
+   const done=!receiving&&!blocked&&!failed&&!officialRunning&&!!(officialDone||!lost&&(r?.receivedAt||r?.answer||
      (r?.output&&r!==activeTurn)||mvTaskState(t?.status)==='completed'));
    const needsChoice=r?.liveQuestion&&!r.followups?.some(f=>f.question===r.liveQuestion.id);
    const textReply=r?.kind==='chat'&&r.answer&&!r.output&&!r.nativeAssets?.length&&!r.widgets?.length;
-   const state=officialDone||officialFailure||blocked?official:lost?'接收已断开':officialRunning?official:r?.stopped?'已请求中止':failed?'未完成':done?(textReply?'已回复':'已完成'):paused?'查询暂停':needsChoice?'等待选择':t?.status==='queued'?'排队中':'进行中';
+   const state=officialFailure||blocked?official:receiving?'正在接收视频':officialDone?official:lost?'接收已断开':officialRunning?official:r?.stopped?'已请求中止':failed?'未完成':done?(textReply?'已回复':'已完成'):paused?'查询暂停':needsChoice?'等待选择':t?.status==='queued'?'排队中':'进行中';
    const byStep=new Map();
    const eventFrom=(source,label,index)=>{
      if(!byStep.has(source)){
@@ -2094,6 +2100,7 @@
    if(!original?.length)events.sort((a,b)=>a.at-b.at);
    const last=r?.receivedAt||t?.updated_at*1000||events.at(-1).at;
    const description=String((r?.recovered?'已在本机补拼完整视频':'')||native?.description||r?.nativeSummary||native?.reply||r?.mediaReply||r?.answer||t?.error||(paused&&done?'服务端已完成，可取回结果':r?.error)||r?.partial||(r&&summary(r))||(done?(labels[t?.kind]||'')+'任务已完成':failed?'任务未能完成':t?mvStage(t)[0]:events.at(-1).label));
+   if(receiving)events.push({label:'工作台正在接收视频',at:last,account,body:'Muse 已返回视频卡片，正在取回可播放的文件。'});
    if(done||failed||blocked){
      const terminal=events.find(e=>!e.history&&!e.section&&(e.label===state||done&&/^(Completed|Done)$/i.test(e.label)));
      if(!terminal){
@@ -3339,6 +3346,8 @@
      nativeOrder(body,plan,groups,lazy);
      if(r.followups?.length)drawMoods(r,body,true)
    }
+   if(!mine&&pendingVideo(r)&&!interrupted(r)&&!r.error)
+     body.append(node('div','mc-hint','工作台 · 正在接收 Muse 已返回的视频文件'));
    if(!mine&&r.localNotice)body.append(node('div','mc-hint','工作台 · '+r.localNotice));
    const asset=assets.length===1?assets[0]:null;
    if(r.output&&!mine&&r.attachments.some(a=>a.kind===r.output.kind)){
@@ -4135,8 +4144,14 @@
    let found=false;
    for(const r of targets){
      const lost=interrupted(r)||r.inboxStatus==='closed';
-     if(r.kind!=='chat'||!r.account||r.job||activeTurn===r||
-        !(lost&&r.thread?.account===r.account||!r.output&&(r.stopped||r.error==='已停止接收回复')))continue;
+     if(r.kind!=='chat'||!r.account||r.job||activeTurn===r)continue;
+     const bound=r.thread?.account===r.account&&r.thread.id;
+     // Older unscoped file-only records can contain the previous answer
+     // before the current one. Never edit them on text similarity alone.
+     const legacy=bound&&!r.instruction&&!r.prompt&&r.attachments?.length&&!r.followups?.length&&
+       !r.bubbles?.length&&!r.layout&&!r.output&&r.answer&&!r.error&&!r.stopped;
+     const pending=pendingVideo(r);
+     if(!(bound&&(lost||pending||legacy)||!r.output&&(r.stopped||r.error==='已停止接收回复')))continue;
      const id=r.deliveryId||r.followups?.at(-1)?.id;
      if(!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(id))continue;
      clearTimeout(recoveryTimers.get(r));recoveryTimers.delete(r);
@@ -4149,17 +4164,24 @@
          found=true
        }
        if(!data.videos?.length&&!(lost&&data.bubbles?.length))continue;
+       if(legacy&&!data.bubbles?.length)continue;
        if(data.bubbles){
          if(!Array.isArray(data.bubbles)||!data.bubbles.every(t=>typeof t==='string')||
-            !data.bubbles.join('\n\n').startsWith(r.answer||'')||data.layout?.styles?.length!==data.bubbles.length)continue;
+            data.layout?.styles?.length!==data.bubbles.length)continue;
+         const full=data.bubbles.join('\n\n');
+         if(!full.startsWith(r.answer||'')){
+           const prior=legacy&&rows.find(t=>t.time===r.previousTime);
+           if(!prior?.answer||prior.account!==r.account||prior.thread?.account!==r.account||
+              prior.thread.id!==bound||r.answer!==prior.answer+'\n\n'+full)continue
+         }
          r.bubbles=data.bubbles;r.layout=data.layout;r.replyFormat=3;
-         r.answer=data.bubbles.join('\n\n');rememberOrder(r)
+         r.answer=full;rememberOrder(r)
        }
        for(const video of data.videos||[])receivedVideo(r,video);
        if(data.task?.title&&(!r.nativeTitle||data.task.title===r.nativeTitle))applyTask(r,data.task);
        bindThread(r,r.account,data.thread,data.proof);
        clearInterruption(r);delete r.stopped;
-       if(!data.inbox&&/^(进行中|In progress)$/i.test(r.nativeState)){
+       if(!data.inbox&&(pendingVideo(r)||/^(进行中|In progress)$/i.test(r.nativeState))){
          r.streamLost=true;r.localNotice='已取回内容，任务状态待核对。'
        }
        found=true;

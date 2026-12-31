@@ -307,6 +307,41 @@ with tempfile.TemporaryDirectory() as tmp:
             assert page.evaluate(RECEIPTS,keys)[1].get('reply')=='收到三份'
             assert not page.evaluate(RECEIPTS,[{'caption':'附件'}])[0]['current']
         assert page.evaluate(rs.LAST_USER)=={'file':True}
+        # A file-only send can gain a user bubble as Muse processes audio.
+        page.set_content("""<main>
+         <div class="group/msg"><div class="hatch-chat-groupable-bubble chat-user-bubble">上轮</div></div>
+         <div class="group/msg"><div class="hatch-chat-groupable-bubble hatch-agent-bubble-bg">请补传素材</div></div>
+         <div data-testid="hatch-chat-attachment-presentation-video"><img src="old.png"></div>
+         <div class="group/msg ms-auto items-end" id="upload">
+           <img><img><img><video src="input.mp4"></video><button data-pel-click="chat_audio_overflow_open"></button>
+         </div></main>""")
+        key=[{'attachment':0}]
+        assert page.evaluate(rs.REPLY_SNAPSHOT,key)['texts']==[]
+        page.locator('#upload').evaluate("""g=>g.insertAdjacentHTML('beforeend',
+            '<div class="hatch-chat-groupable-bubble chat-user-bubble">[Voice note]</div>')""")
+        snap=page.evaluate(rs.REPLY_SNAPSHOT,key)
+        assert snap and not snap['texts'] and not snap['videoKeys'],snap
+        assert json.loads(page.evaluate(engine._POLL_CHAT_JS))['txt']==''
+        assert page.evaluate(rs.LAST_USER)['file']
+        page.locator('main').evaluate("""g=>g.insertAdjacentHTML('beforeend',
+            '<div data-message-author-role="assistant"><b>已收齐</b></div>'+
+            '<div data-testid="hatch-chat-attachment-presentation-video"><img src="draft.png"></div>'+
+            '<div data-message-author-role="assistant">完成</div>'.repeat(2)+
+            '<div data-testid="hatch-chat-attachment-presentation-video"><img src="final.png"></div>')""")
+        snap=page.evaluate(rs.REPLY_SNAPSHOT,key)
+        assert snap['texts']==['已收齐','完成','完成']
+        assert snap['layout']['order']==[['text',0],['video',0],['text',1],['text',2],['video',1]]
+        assert [c['poster'] for c in snap['videoKeys']]==[c['poster'] for c in page.evaluate(rs.CHAT_VIDEO+'('+json.dumps(key)+',true)')]
+        assert page.evaluate(RECEIPTS,key)[0]['reply']=='已收齐\n完成\n完成'
+        assert page.evaluate(RECEIPTS,['上轮',*key])[0]['reply']=='请补传素材'
+        page.locator('#upload .chat-user-bubble').evaluate("(e)=>e.innerText='转录更新'")
+        page.locator('#upload img,#upload video').evaluate_all("els=>els.forEach(e=>e.remove())")
+        assert page.evaluate(rs.REPLY_SNAPSHOT,key)['texts']==snap['texts']
+        assert page.evaluate(rs.REPLY_SNAPSHOT,[{'caption':'转录更新'}])['texts']==snap['texts']
+        page.locator('main').evaluate("""g=>g.insertAdjacentHTML('beforeend',
+            '<div class="group/msg ms-auto items-end"><img src="next.png"></div><div data-message-author-role="assistant">其他轮次</div>')""")
+        assert not page.evaluate(rs.REPLY_SNAPSHOT,key)
+        assert page.evaluate(rs.REPLY_SNAPSHOT,[{'attachment':1}])['texts']==['其他轮次']
         # File-only first message, then a second question. Cards on either
         # side belong to this request, but earlier files/options do not.
         def card(name):
@@ -588,6 +623,33 @@ with tempfile.TemporaryDirectory() as tmp:
         badges=[item['moods'] for item in updates if 'moods' in item]
     assert badges==[[dict(id='',text='🎉')]] and waiting.out=='晚到的正文'
     waiting._send.assert_called_once_with('开始')
+
+    # The global text can change during a file upload even before a new
+    # user message exists. Never publish that old text or end the stream.
+    clock[0]=0
+    scoped=rs.Turn(Mock(current_acc_id='file-owner'))
+    scoped.key={'attachment':0}
+    scoped.channel=rs.Channel(threading.Event())
+    scoped._send=Mock()
+    scoped.base=(1,'旧消息')
+    scoped.latest={}
+    def poll_old():
+        scoped.observed=2
+        scoped.snapshot='上一轮的请求'
+        scoped.native_busy=False
+    scoped._poll_chat=poll_old
+    layout=dict(styles=[[],[]],order=[['text',0],['text',1]])
+    def anchored(*args,**kwargs):
+        if clock[0]<60:return None
+        return dict(thread='current',texts=['相同','相同'],layout=layout)
+    with patch('time.monotonic',lambda:clock[0]),patch.object(rs,'chat_cards',return_value=[]), \
+         patch.object(rs,'reply_snapshot',side_effect=anchored):
+        edits=[]
+        for piece in rs.native_events(scoped,'',Stop()):
+            if piece is None:assert not scoped.snapshot
+            if isinstance(piece,rs.Revision):edits.append(piece.full)
+        assert edits==['相同\n\n相同'] and scoped.thread_id=='current'
+        scoped._send.assert_called_once_with('')
 
     # Reproduce a 5s partial result followed by the final 10s video.
     # Deliberately keep Muse busy, with no second user input.
