@@ -72,7 +72,22 @@
 #operations .mc .mc-ready-link button{background:transparent;color:inherit;font-size:13px;gap:6px;padding:7px 10px}
 #operations .mc .mc-ready-link button:hover{background:#80808024}
 #operations .mc .mc-ready-link svg{width:16px;height:16px}
-#operations .mc .mc-jump{position:absolute;bottom:100%;left:50%;transform:translateX(-50%);background:var(--mine);box-shadow:var(--shadow);font-size:13px}
+/* The jump button floats over messages, so its fill must stay opaque. */
+#operations .mc .mc-jump{
+ --jump-hover:#98ceff;--jump-press:#80c0fb;
+ position:absolute;bottom:100%;left:50%;transform:translateX(-50%);
+ background:var(--mine);box-shadow:var(--shadow);font-size:13px;
+ transition:background-color .14s ease,box-shadow .14s ease
+}
+#operations .mc .mc-jump:is(:hover,:focus-visible){
+ background:var(--jump-hover);
+ box-shadow:inset 0 0 0 1px #1673c720,0 3px 12px #095ca82e
+}
+#operations .mc .mc-jump:active{
+ background:var(--jump-press);
+ box-shadow:inset 0 1px 3px #003d782b,0 1px 4px #095ca821
+}
+@media(prefers-reduced-motion:reduce){#operations .mc .mc-jump{transition:none}}
 .mc-pop{position:absolute;top:60px;left:12px;z-index:4;background:white;border-radius:18px;padding:8px;box-shadow:var(--shadow);font-size:14px}
 #operations .mc .mc-pop button{display:flex;width:100%;justify-content:flex-start}
 .mc-alert{color:#b12837;text-align:center;font-size:13px;overflow-wrap:anywhere}
@@ -643,6 +658,7 @@ body:has(#operations:not([hidden]) .mc:not([hidden])){background:#fbfbfb}
  color-scheme:dark;background:var(--base);
  & .mc-top{background:linear-gradient(var(--base) 12%,transparent)}
  & .mc-dock{background:linear-gradient(transparent,var(--base) 60%)}
+ & .mc-jump{--jump-hover:#0065cc;--jump-press:#0055ad}
  & .mc-feed,& .mc-activity{scrollbar-color:#66666c transparent}
  & .mc-top button:not(.mc-avatar),& .mc-head span,& .mc-pop,& .mc-box,& .mc-actions:not(.keep,.saved),& .mc-quote button,& .mc-floating{
    background:var(--surface);color:var(--ink);border-color:var(--edge)

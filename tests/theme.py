@@ -80,6 +80,32 @@ def run(root, capture=None):
                 p.press('.mc textarea', 'Enter')
                 p.wait_for_selector('.mc-choices button')
                 p.fill('.mc textarea', '保留这份草稿')
+            # Reproduce scrolling away from the latest reply. In both
+            # themes hover and press must stay opaque and keep the hit area
+            # fixed. Clicking must still return to the latest message.
+            feed = p.locator('.mc-feed')
+            feed.evaluate("""e=>{
+                const gap=document.createElement('div');
+                gap.id='jump-test-gap';gap.style.height='1800px';
+                e.prepend(gap);e.scrollTop=e.scrollHeight
+            }""")
+            feed.evaluate('e=>new Promise(ok=>requestAnimationFrame(()=>requestAnimationFrame(()=>{e.scrollTop=0;ok()})))')
+            jump = p.locator('.mc-jump')
+            jump.wait_for()
+            def jump_color():
+                color = jump.evaluate('e=>getComputedStyle(e).backgroundColor')
+                assert color.startswith('rgb('), (mode, color)
+                return color
+            initial, bounds = jump_color(), jump.bounding_box()
+            jump.hover()
+            hovered = jump_color()
+            assert hovered != initial and jump.bounding_box() == bounds
+            p.mouse.down()
+            assert jump_color() != hovered and jump.bounding_box() == bounds
+            p.mouse.up()
+            jump.wait_for(state='hidden')
+            assert feed.evaluate('e=>e.scrollHeight-e.scrollTop-e.clientHeight<3')
+            p.locator('#jump-test-gap').evaluate('e=>e.remove()')
             surface('.mc-text:has(.mc-choices)', mode)
             assert p.input_value('.mc textarea') == '保留这份草稿'
             if not p.is_visible('.mc-side'):
