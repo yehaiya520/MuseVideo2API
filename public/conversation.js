@@ -368,8 +368,128 @@
      sessionStorage.setItem('mv.chat.options',JSON.stringify({mode:mode.value,ratio:ratio.value,timeMode:true,seconds:sec.value,omit,tools,draftRevision,fileCount:refs.length,hasQuote:!!quote,hasFiles:!!(refs.length||quote)}))
    }catch{warn('草稿未能保存，请勿刷新。')}
  };
+ // Keep the original file and preview nodes alive during a move. Until
+ // release, only the visual gap changes, never the draft or the send order.
+ const strip=q('.mc-strip'),orderStatus=node('span','mc-sort-status');
+ orderStatus.setAttribute('role','status');strip.after(orderStatus);
+ let sorting=null,skipPreview=false;
+ function moveAttachment(from,to){
+   if(from===to||!refs[from]||!refs[to])return;
+   const chip=strip.children[from],anchor=strip.children[to+(to>from?1:0)]||null;
+   const focus=chip.firstElementChild;
+   if(strip.moveBefore)strip.moveBefore(chip,anchor);
+   else strip.insertBefore(chip,anchor);
+   const [asset]=refs.splice(from,1);
+   refs.splice(to,0,asset);
+   saveTray();update();
+   focus.focus({preventScroll:true});
+   chip.scrollIntoView({inline:'nearest',block:'nearest'});
+   orderStatus.textContent=asset.name+' 已移到第 '+(to+1)+' 位，共 '+refs.length+' 个附件'
+ }
+ function finishSort(commit=false){
+   const d=sorting;
+   if(!d)return;
+   sorting=null;
+   if(d.handle.hasPointerCapture(d.id))d.handle.releasePointerCapture(d.id);
+   if(!d.moving)return;
+   cancelAnimationFrame(d.frame);
+   strip.classList.remove('sorting');
+   d.chip.classList.remove('moving');
+   for(const el of strip.children)el.style.removeProperty('translate');
+   strip.style.removeProperty('--slot-x');strip.style.removeProperty('--slot-w');
+   if(commit&&d.valid)moveAttachment(d.from,d.to)
+ }
+ function drawSort(){
+   const d=sorting;
+   if(!d?.moving)return;
+   const rect=strip.getBoundingClientRect();
+   d.valid=d.y>=rect.top-20&&d.y<=rect.bottom+20;
+   const speed=d.x<rect.left+32?-1:d.x>rect.right-32?1:0;
+   if(speed&&d.valid){
+     const before=strip.scrollLeft;
+     strip.scrollLeft+=speed*12;
+     if(before!==strip.scrollLeft)d.frame=requestAnimationFrame(drawSort)
+   }
+   const x=d.x-rect.left+strip.scrollLeft;
+   const {slots,from,width}=d;
+   const last=slots.at(-1).right;
+   const target=slots.findIndex(s=>x<s.right+d.gap/2);
+   const to=d.valid?(target<0?slots.length-1:target):from;
+   if(to!==d.to){
+     d.to=to;
+     const left=to>from?slots[to].right-width:slots[to].left;
+     strip.style.setProperty('--slot-x',left+'px');
+     slots.forEach(({el},i)=>{
+       if(i===from)return;
+       const shift=i>from&&i<=to?-1:i<from&&i>=to?1:0;
+       el.style.translate=shift*(width+d.gap)+'px'
+     })
+   }
+   const left=d.valid?Math.max(0,Math.min(last-width,x-d.offset)):slots[from].left;
+   d.chip.style.translate=(left-slots[from].left)+'px'
+ }
+ strip.addEventListener('pointerdown',e=>{
+   skipPreview=false;
+   if(e.button!==0||!e.isPrimary||e.pointerType==='touch'||sorting||refs.length<2)return;
+   const chip=e.target.closest('.mc-strip>div');
+   if(!chip||chip.lastElementChild.contains(e.target))return;
+   const handle=e.target.closest('.mc-thumb')||chip;
+   handle.setPointerCapture(e.pointerId);
+   sorting={chip,handle,id:e.pointerId,startX:e.clientX,startY:e.clientY}
+ });
+ function trackSort(e){
+   const d=sorting;
+   if(!d||d.id!==e.pointerId)return;
+   d.x=e.clientX;d.y=e.clientY;
+   if(!d.moving){
+     if(Math.hypot(d.x-d.startX,d.y-d.startY)<6)return;
+     d.moving=skipPreview=true;
+     const origin=strip.getBoundingClientRect().left-strip.scrollLeft;
+     d.slots=Array.from(strip.children,el=>{
+       const r=el.getBoundingClientRect();
+       return {el,left:r.left-origin,right:r.right-origin}
+     });
+     d.from=d.slots.findIndex(s=>s.el===d.chip);
+     const slot=d.slots[d.from];
+     d.width=slot.right-slot.left;
+     d.offset=d.startX-origin-slot.left;
+     d.gap=parseFloat(getComputedStyle(strip).columnGap);
+     strip.style.setProperty('--slot-w',d.width+'px');
+     strip.classList.add('sorting');d.chip.classList.add('moving')
+   }
+   cancelAnimationFrame(d.frame);
+   d.frame=requestAnimationFrame(drawSort)
+ }
+ strip.addEventListener('pointermove',trackSort);
+ strip.addEventListener('pointerup',e=>{
+   if(e.pointerId!==sorting?.id)return;
+   trackSort(e);
+   if(sorting.moving){cancelAnimationFrame(sorting.frame);drawSort()}
+   finishSort(true)
+ });
+ // A captured pointer can still produce a click after dragging, including
+ // when the card was returned to its original slot. Keyboard clicks pass.
+ strip.addEventListener('click',e=>{
+   if(skipPreview&&e.detail){e.preventDefault();e.stopPropagation()}
+ },true);
+ strip.addEventListener('lostpointercapture',e=>{
+   if(e.pointerId===sorting?.id)finishSort()
+ });
+ strip.addEventListener('keydown',e=>{
+   if(sorting||!e.altKey||!['ArrowLeft','ArrowRight'].includes(e.key))return;
+   const chip=e.target.closest('.mc-strip>div');
+   if(!chip||chip.lastElementChild.contains(e.target))return;
+   e.preventDefault();
+   const from=Array.prototype.indexOf.call(strip.children,chip);
+   moveAttachment(from,from+(e.key==='ArrowLeft'?-1:1))
+ });
+ window.addEventListener('blur',()=>finishSort());
+ window.addEventListener('resize',()=>finishSort());
+ window.addEventListener('keydown',e=>{
+   if(sorting&&e.key==='Escape'){e.preventDefault();finishSort()}
+ });
  let trayFiles=new Set();
- function tray(){
+ function saveTray(){
    const nextFiles=new Set([...refs,quote?.asset].map(a=>a?.file).filter(Boolean));
    for(const file of trayFiles){
      if(nextFiles.has(file)||!urls.has(file)||rows.some(r=>r.attachments.some(a=>a.file===file)||r.followups?.some(f=>f.attachments?.some(a=>a.file===file))))continue;
@@ -386,11 +506,24 @@
        .catch(()=>warn('附件草稿保存失败，请勿刷新。'))
    }
    remember();
-   const strip=q('.mc-strip'),bar=q('.mc-quote');
+ }
+ function tray(){
+   finishSort();
+   saveTray();
+   const bar=q('.mc-quote');
    strip.hidden=!refs.length;strip.replaceChildren();
-   refs.forEach((a,i)=>{
-     const chip=node('div');chip.title=a.name;
-     chip.append(attachmentThumb(a),button('移除 '+a.name,()=>{refs.splice(i,1);tray()},'close'));strip.append(chip)
+   refs.forEach(a=>{
+     const chip=node('div'),thumb=attachmentThumb(a);
+     chip.title=a.name;
+     if(refs.length>1){
+       thumb.tabIndex=0;
+       thumb.title=(thumb.title||a.name)+' · 拖动排序，或按 Alt + ← / →';
+       thumb.setAttribute('aria-keyshortcuts','Alt+ArrowLeft Alt+ArrowRight')
+     }
+     chip.append(thumb,button('移除 '+a.name,()=>{
+       const index=Array.prototype.indexOf.call(strip.children,chip);
+       if(index>=0){refs.splice(index,1);tray()}
+     },'close'));strip.append(chip)
    });
    bar.hidden=!quote;bar.replaceChildren();
    if(quote){

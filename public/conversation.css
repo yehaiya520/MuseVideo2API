@@ -52,6 +52,14 @@
 .mc-opts,.mc-quote,.mc-strip{margin:4px 8px;overflow:auto;font-size:13px}
 .mc-opts{flex-wrap:wrap;color:#365578}
 #operations .mc .mc-opts select{padding:4px 7px;background:#edf5ff;width:auto;max-width:100%;font-size:13px}
+.mc-strip{position:relative;isolation:isolate;user-select:none;overscroll-behavior-x:contain}
+.mc-strip>div:not(:only-child){cursor:grab}
+.mc-strip.sorting::before{content:"";position:absolute;left:var(--slot-x);width:var(--slot-w);inset-block:1px;border-radius:14px;box-sizing:border-box;border:1.5px dashed #4998eb;background:#459ceb18}
+.mc-strip.sorting>div{transition:translate .15s cubic-bezier(.2,.8,.25,1)}
+.mc-strip.sorting>div.moving{z-index:1;transition:none;box-shadow:inset 0 0 0 2px #459ceb,0 3px 12px #0d519b36;opacity:.94}
+#operations .mc .mc-box .mc-strip.sorting :is(div,button,span){cursor:grabbing}
+.mc-sort-status{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
+@media(prefers-reduced-motion:reduce){.mc-strip.sorting>div{transition:none}}
 .mc-strip>div{display:flex;align-items:center;flex-shrink:0;gap:4px;padding:4px 6px;border-radius:14px;background:#f0f2f4}
 #operations .mc-strip .mc-thumb{width:48px;height:48px}
 .mc-strip span,.mc-quote span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:180px}
