@@ -559,14 +559,27 @@
    }
  }
  const voicePattern=new RegExp([...voiceWords.keys()].sort((a,b)=>b.length-a.length).join('|'),'g');
+ // Some recognizers separate Mandarin tokens with horizontal whitespace.
+ // Keep line breaks, Latin phrases, numeric groups and the raw undo copy intact.
+ function compactVoice(text,offsets){
+   const gaps=/(?<=[\p{Script=Han}，。！？、；：…—“”‘’《》【】「」『』（）])[\p{Zs}\t\u200b\ufeff]+(?=[\p{Script=Han}，。！？、；：…—“”‘’《》【】「」『』（）,.!?;:])|(?<=\p{Script=Han}[\p{Zs}\t\u200b\ufeff]*[,.!?;:])[\p{Zs}\t\u200b\ufeff]+(?=\p{Script=Han})/gu;
+   const clean=text.replace(gaps,(gap,at)=>{
+     if(offsets)offsets.fill(1,at+1,at+1+gap.length);
+     return ''
+   });
+   // Map UTF-16 boundaries, including pauses inside a removed gap.
+   if(offsets)for(let i=1;i<offsets.length;i++)offsets[i]=offsets[i-1]+1-offsets[i];
+   return clean
+ }
  function voiceCandidates(result,start){
    const best=result[0];
-   if(!(best?.confidence>=.5&&best.confidence<=1))return;
+   if(!(best?.confidence>=.5&&best.confidence<=1)||!best.transcript)return;
+   const raw=compactVoice(best.transcript.trim());
    const choices=Array.from(result).slice(1,3)
-     .filter(r=>r?.confidence>=Math.max(.5,best.confidence-.08)&&r.confidence<=1&&
-       r.transcript?.length===best.transcript.length&&r.transcript!==best.transcript)
-     .map(r=>r.transcript);
-   if(choices.length)return {start,raw:best.transcript,choices}
+     .filter(r=>r?.confidence>=Math.max(.5,best.confidence-.08)&&r.confidence<=1&&r.transcript)
+     .map(r=>compactVoice(r.transcript.trim()))
+     .filter(choice=>choice.length===raw.length&&choice!==raw);
+   if(choices.length)return {start:start+best.transcript.length-best.transcript.trimStart().length,raw,choices}
  }
  let voiceSegmenter;
  function crossesVoiceWord(left,error,right){
@@ -613,8 +626,8 @@
  }
 
 
- // Insert punctuation only. Offsets always refer to the original transcript,
- // including its spaces and the punctuation supplied by the browser.
+ // Insert punctuation without replacing the browser's own punctuation.
+ // Recognition boundaries have already been mapped to the displayed text.
  function punctuateVoice(text,breaks=[]){
    if(!/[\u3400-\u9fff]/u.test(text))return text;
    const marks=new Map(),protectedRanges=[];
@@ -659,16 +672,25 @@
      if(/^(?:谢谢(?:大家|各位|你们)?|太好了|大家好|再见)$/.test(clause))return '！';
      return '。'
    }
-   // Browser final segments and reconnects can also fall inside a word.
+   // A recognition boundary can fall inside a word, even after a long pause.
+   let words;
    for(const {at,pause} of breaks){
      const prev=text.slice(Math.max(0,at-90),at).trimEnd().split(/[，。！？；,.!?\n]/).at(-1);
      const next=text.slice(at,at+20).trimStart();
      if(!next||!prev||!/[一-龥]$/.test(prev)||!/^[一-龥]/.test(next))continue;
      if(/[的把在和及与跟给将让向从于到很最就没不想要为是或被这那第每个]$/.test(prev)||
         /^[的了着过吗呢吧啊呀嘛]/.test(next))continue;
-     if(ending(prev)==='？'&&prev.length>=3)put(at,'？');
-     else if(prev.length>=5&&(pause>=1350||/^(?:我想|下一步|今天我们|还有一个|请你|现在我们)/.test(next)))put(at,ending(prev));
-     else if(prev.length>=6&&(pause>=480||prev.length>=12))put(at,'，')
+     const clause=/^(?:我想|下一步|今天我们|还有一个|请你|现在我们)/.test(next);
+     if(!clause&&!(pause>=480))continue;
+     if(Intl.Segmenter){
+       words??=new Intl.Segmenter('zh-CN',{granularity:'word'}).segment(text);
+       if(words.containing(at)?.index<at)continue
+     }
+     const mark=ending(prev);
+     if(mark==='？'&&prev.length>=3)put(at,mark);
+     else if(prev.length>=5&&(pause>=1350||clause))put(at,mark);
+     // A final result may be a single character. Its length is not a pause.
+     else if(prev.length>=6&&pause>=480)put(at,'，')
    }
    const boundaries=[...marks.keys()].sort((a,b)=>a-b);
    let boundary=0;
@@ -768,17 +790,21 @@
    }
    function completeSection(){
      if(section===null)return;
-     const raw=input.value.slice(section.start);
+     const {raw,alternatives,breaks}=section;
      priorRaw+=raw;
-     const changes=[],corrected=correctVoice(raw,section.alternatives,changes);
+     const offsets=new Uint32Array(raw.length+1);
+     const clean=compactVoice(raw,offsets);
+     for(const part of alternatives)part.start=offsets[part.start];
+     for(const point of breaks)point.at=offsets[point.at];
+     const changes=[],corrected=correctVoice(clean,alternatives,changes);
      // Don't insert a pause between two halves of a repaired word.
      const inside=new Set();
      for(const {at,end,error,word} of changes){
        corrections.add(error+' → '+word);
        for(let i=at+1;i<end;i++)inside.add(i)
      }
-     const formatted=punctuateVoice(corrected,section.breaks.filter(b=>!inside.has(b.at)));
-     if(formatted!==raw)input.value=input.value.slice(0,section.start)+formatted;
+     const formatted=punctuateVoice(corrected,breaks.filter(b=>!inside.has(b.at)));
+     input.value=section.prefix+formatted;
      section=null;lastPause=input.value;remember()
    }
    const listening=()=>current()&&phase==='listening';
@@ -814,7 +840,7 @@
            const now=performance.now(),gap=now-section.lastSound;
            if(section.lastSound&&gap>=480){
              const previous=section.breaks.at(-1);
-             if(previous?.at===input.value.length-section.start)previous.pause=gap;
+             if(previous?.at===section.raw.length)previous.pause=gap;
              else section.pause=gap
            }
            section.lastSound=now
@@ -850,7 +876,7 @@
          input.value=original;remember();clearVoiceUndo();update();input.focus()
        });
        undo.className='mc-unpunctuate';
-       undo.title=['撤回听写纠错和自动标点',...corrections].join('\n');
+       undo.title=['还原听写时的空格、文字和标点',...corrections].join('\n');
        const audio=recording.querySelector('audio');
        if(audio)audio.after(undo);
        else{
@@ -922,7 +948,7 @@
    }
    function begin(){
      resetAfterEdit();
-     section={start:input.value.length,alternatives:[],breaks:[],lastSound:0,pause:0};
+     section={prefix:input.value,raw:'',alternatives:[],breaks:[],lastSound:0,pause:0};
      began=performance.now();silentEnds=failures=0;
      setPhase('listening',Speech?'正在连接听写…':'仅录音 · 不支持听写');
      if(Speech)recognize()
@@ -930,8 +956,8 @@
    function recognize(){
      if(!listening())return;
      let speech,error='',received=false;
-     const prefix=input.value,started=performance.now();
-     const offset=prefix.length-section.start;
+     const previous=section.raw,started=performance.now();
+     const offset=previous.length;
      let finalCount=0,finalLength=0;
      const valid=()=>current()&&recognizer===speech;
      function ended(){
@@ -986,7 +1012,8 @@
            section.pause=0
          }
          received=true;failures=0;
-         input.value=prefix+text;
+         section.raw=previous+text;
+         input.value=section.prefix+compactVoice(section.raw);
          remember();update();input.scrollTop=input.scrollHeight
        };
        speech.onend=ended;

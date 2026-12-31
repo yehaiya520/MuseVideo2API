@@ -119,6 +119,37 @@ def run(root, seconds=3, capture=None, browser='chrome'):
         assert p.evaluate('()=>{'+rule+"""
           return punctuateVoice('第一段结束了我们继续拍摄', [{at:6,pause:1600}])
         }""")=='第一段结束了。我们继续拍摄。'
+        # Spaces are an ASR artifact, including non-breaking and ideographic
+        # spaces. Offsets must still address the same UTF-16 boundaries.
+        spacing=[
+            ('请 完 成 动 作 表 情 、 口 型 的 迁 移 。','请完成动作表情、口型的迁移。'),
+            ('这\u3000段\u00a0视\u200b频\t保  留 ！\n请 继 续 。','这段视频保留！\n请继续。'),
+            ('请 说 “ 你 好 ” ， 再 说 《 再 见 》 。','请说“你好”，再说《再见》。'),
+            ('大 家 好 , 今 天 拍 摄 !','大家好,今天拍摄!'),
+            ('用 Chat GPT 设 置 9:16 和 15.5 秒 。','用 Chat GPT 设置 9:16 和 15.5 秒。'),
+            ('联 系 a@example.org 和 https://muse.ai/a?b=1','联系 a@example.org 和 https://muse.ai/a?b=1'),
+            ('10:30 开 会 ， 编 号 12 34','10:30 开会，编号 12 34'),
+            ('Hello, world! 保 留 English words','Hello, world! 保留 English words'),
+            ('🌊𠀀 好 好 好……','🌊𠀀好好好……'),
+            ('',''),
+        ]
+        actual=p.evaluate('items=>{'+correction+r"""
+          return items.map(([s])=>{
+            const offsets=new Uint32Array(s.length+1);
+            const t=compactVoice(s,offsets);
+            if(compactVoice(t)!==t||offsets.at(-1)!==t.length)throw Error('unstable');
+            for(let i=0;i<s.length;i++){
+              const ch=t.slice(offsets[i],offsets[i+1]);
+              if(ch!==s[i]&&(ch||!/[ \t\u00a0\u200b\u3000]/.test(s[i])))throw Error('bad offset')
+            }
+            return t
+          })
+        }""",spacing)
+        for result,(src,want) in zip(actual,spacing):
+            assert result==want,(src,result,want)
+        assert p.evaluate('()=>{'+rule+"""
+          return punctuateVoice('请保留视频中的人物形象和原来的背景。', [{at:13,pause:1650}])
+        }""")=='请保留视频中的人物形象和原来的背景。'
         p.wait_for_selector('.mc-bar .mic:enabled')
         send.click()
         session(1)
@@ -246,12 +277,12 @@ def run(root, seconds=3, capture=None, browser='chrome'):
         mic.click()
         session(count+2)
         count+=1
-        p.evaluate("sessions.at(-1).say('镜头缓慢推禁')")
+        p.evaluate("sessions.at(-1).say('镜 头 缓 慢 推 禁')")
         assert field.input_value()=='已有镜头推禁。镜头缓慢推禁'
         panel.get_by_text('暂停',exact=True).click()
         phase('paused')
         assert field.input_value()=='已有镜头推禁。镜头缓慢推进。'
-        prefix='保留手改的运静。'
+        prefix='保 留 手 改 的 运 静。'
         field.fill(prefix)
         panel.get_by_text('继续',exact=True).click()
         session(count+2)
@@ -279,6 +310,32 @@ def run(root, seconds=3, capture=None, browser='chrome'):
         assert field.input_value()==prefix+'采用电影级的运静。保持人物形象的一致姓。视频时常为5秒'
         assert field.input_value()==p.evaluate("sessionStorage['mv.chat.draft']")
         assert not errors and not posts,(errors,posts)
+        # Live interim replacement and a restart mid-word. Preserve the
+        # literal typed prefix and restore the exact pre-cleanup transcript.
+        prefix='手 工 输 入  Chat GPT  '
+        field.fill(prefix)
+        mic.click()
+        session(count+2)
+        count+=1
+        first='请 保 留 视 频 中 的 人 物 形 象 和 原 '
+        p.evaluate("s=>{const r=sessions.at(-1);r.say('请 保 证');r.say(s);r.onend()}",first)
+        session(count+2)
+        count+=1
+        second=' 来 的 背 景 。'
+        last=' 视 频 时 常 为5秒'
+        p.evaluate("""([a,b])=>{
+          const pieces=[...a].map(transcript=>[{transcript}]);
+          pieces.push([{transcript:b,confidence:.92},{transcript:'视频时长为5秒',confidence:.89}]);
+          pieces.forEach(r=>r.isFinal=true);
+          sessions.at(-1).onresult({results:pieces})
+        }""",[second,last])
+        assert field.input_value()==prefix+'请保留视频中的人物形象和原来的背景。视频时常为5秒'
+        send.click()
+        controls.wait_for()
+        assert field.input_value()==prefix+'请保留视频中的人物形象和原来的背景。视频时长为5秒。',field.input_value()
+        assert field.input_value()==p.evaluate("sessionStorage['mv.chat.draft']")
+        controls.get_by_role('button',name='还原原文').click()
+        assert field.input_value()==prefix+first+second+last
         # A browser error can arrive without the corresponding end event.
         mic.click()
         session(count+2)
