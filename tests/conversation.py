@@ -531,7 +531,8 @@ def run(root, capture=None):
         assert not p.locator('.mc-reader img').count()
         assert p.locator('.mc-reader h1').inner_text()=='春日散步'
         with p.expect_download() as download:
-            p.click('.mc-reader a')
+            p.click('.mc-reader [aria-label=更多操作]')
+            p.click('.mc-md-menu [aria-label=下载]')
         assert download.value.path().read_text(encoding='utf8')==widgets()[0]['text']
         p.keyboard.press('Escape')
         p.click('.mc-play')

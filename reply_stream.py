@@ -1025,7 +1025,7 @@ class Inbox:
         task=self.turn.monitor.last
         if task.get('task_state') and task.get('title'):
             fields['task']={k:task[k] for k in ('title','task_state','description','steps') if k in task}
-            previews=[step for step in task.get('details',[]) if step.get('assets')]
+            previews=[step for step in task.get('details',[]) if step.get('assets') or step.get('documents')]
             if previews:fields['task']['details']=previews
         try:
             remember_delivery(self.turn.engine.cfg.media_dir,self.delivery,self.files,self.thread,**fields)
@@ -1085,7 +1085,7 @@ class Inbox:
             # A separate reply may finish the task after the chat stream ends.
             # Resume only the matched panel, never an arbitrary recent task.
             try:
-                fields=('title','description','steps','details','history','task_state')
+                fields=('title','description','steps','details','history','task_state','generating')
                 updates=turn.monitor.finish_sample(self.closed) or {}
                 if any(k in updates for k in fields):
                     change['task']={k:task[k] for k in fields if k in task}
@@ -1716,6 +1716,8 @@ def install(api):
     engine = api.engine
     if getattr(engine, '_mv_replies', False):
         return
+    from chat_documents import attach_markdown
+    attach_markdown(api)
     original = type(engine)._chat_stream_turn
     channels={}
     inboxes={}

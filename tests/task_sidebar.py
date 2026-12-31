@@ -89,6 +89,7 @@ def run(root, capture=None):
         p.locator('.mc-activity>button').first.click()
         remote.append(dict(id='previous',prompt='上年任务',kind='image',result={'url':'/v1/media/sample.png'},created_at=now.replace(year=2025).timestamp(),
                            status='completed', account='B',mv_activity={
+                               'task_state':'已完成','generating':{'1':'正在生成...'},
                                'title':'核实视频尺寸','steps':['已开始','读取尺寸','子智能体 01','核对时长'],
                                'details':[dict(index=1,label='读取尺寸',body='实测尺寸为 720×960。'),
                                           dict(index=3,label='核对时长',body='共 15 秒。')]}))
@@ -100,6 +101,7 @@ def run(root, capture=None):
         days.nth(3).click()
         p.locator('.mc-task').last.click()
         before=p.eval_on_selector('.mc-activity','e=>e.scrollTop')
+        assert not p.locator('.mc-generating').count()
         assert '查看作品' not in p.inner_text('.mc-summary')
         p.locator('.mc-summary .mc-tile').click()
         p.wait_for_selector('.mc-theater img')
@@ -151,12 +153,29 @@ def run(root, capture=None):
         p.click('[data-t=chat]')
         p.wait_for_selector('.mc-list .mc-row')
         assert not p.is_visible('.mc-side')
+        remote.append(dict(id='delegate',prompt='检查委托',kind='video',created_at=now.timestamp()+1,
+                           status='running',account='B',mv_activity={
+                               'title':'委托重绘','task_state':'进行中','generating':{'1':'正在生成...'},
+                               'steps':['已开始','已委托重绘','子智能体 01','检查素材'],
+                               'details':[dict(index=3,label='检查素材',body='已核实尺寸。')]}))
         remote.extend([
             dict(id='warmup',prompt='测试工作区预热',kind='video',created_at=now.timestamp(),account='A',
                  status='failed',error='90 秒内没有取得 Muse 送达结果。',mv_activity={'status':'正在预热'}),
             dict(id='declined',prompt='测试原文回显',kind='video',created_at=now.timestamp()-5,account='A',
                  status='failed',error='该请求违反了内容政策。',mv_activity={'reply':'该请求违反了内容政策。'})])
         p.locator('.mc-shortcuts button').first.click()
+        for width in (1440,390):
+            p.set_viewport_size(dict(width=width,height=826))
+            p.locator('.mc-task').filter(has_text='委托重绘').click()
+            row=p.locator('.mc-steps>button + .mc-generating[role=status]')
+            assert row.inner_text()=='正在生成...'
+            assert row.evaluate("e=>e.nextElementSibling.tagName==='H3' && e.tabIndex===-1 && e.offsetHeight===44")
+            assert row.locator('svg').evaluate("e=>getComputedStyle(e).animationName==='none'")
+            assert p.locator('.mc-steps>button').count()==3
+            p.locator('.mc-steps>button').last.click()
+            assert '已核实尺寸' in p.inner_text('.mc-summary')
+            p.keyboard.press('Escape')
+        p.set_viewport_size(dict(width=1440,height=826))
         p.locator('.mc-task').filter(has_text='测试工作区预热').click()
         assert '工作台已创建任务' in p.inner_text('.mc-summary')
         p.keyboard.press('Escape')

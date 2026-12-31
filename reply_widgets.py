@@ -74,7 +74,7 @@ for(const [index,el] of parts.entries()){
     const lines=card.innerText.trim().split(/\n+/);
     const title=/^md$/i.test(lines.at(-1))?lines.at(-2)?.trim():'';
     result.push({kind:/\.(md|markdown)$/i.test(name)?'markdown':'document',index:slot,name,
-      cardId:card.dataset.testid,title:title||''});
+      cardId:card.dataset.testid,title:title||'',thread:location.pathname.match(/^\/thread\/([\w-]+)$/)?.[1]||''});
   }else if(el.dataset.testid?.endsWith('presentation-audio')){
     result.push({kind:'audio',index});
   }else{
@@ -108,6 +108,11 @@ if(target.dataset.testid?.endsWith('presentation-file')){
   const names=[name,name.replace(/\.[^.]+$/,'')];
   if(title)names.push(title);
   const matches=()=>names.includes(byId('file-name')?.innerText.trim());
+  // The file editor replaces the activity pane. Closing the editor alone
+  // leaves it collapsed, so subsequent passive polls can never see completion.
+  const panel=()=>document.querySelector('[data-testid=hatch-status-panel-sliding-surface]');
+  const width=panel()?.getBoundingClientRect().width;
+  const thread=location.pathname;
   card.click();
   try{
     const more=await waitFor(()=>matches()&&byId('more-actions'));
@@ -120,7 +125,26 @@ if(target.dataset.testid?.endsWith('presentation-file')){
     return 'not-ready'
   }finally{
     byId('close')?.click();
-    await waitFor(()=>!byId('file-name'))
+    await waitFor(()=>!byId('file-name'));
+    if(width&&!panel()&&location.pathname===thread){
+      // Only restore the pane we displaced, using its native edge handle.
+      // Never activate a chat control or a task from this cleanup path.
+      for(let i=0;i<10&&!panel();i++){
+        await sleep(80);
+        if(location.pathname!==thread||panel()||byId('file-name')||document.querySelector('[role=dialog]'))break;
+        const handle=document.querySelector('[data-testid=hatch-status-panel-open-drag-handle]');
+        const box=handle?.getBoundingClientRect();
+        if(!box?.width||!box.height||getComputedStyle(handle).visibility!=='visible')continue;
+        const rtl=getComputedStyle(handle).direction==='rtl';
+        const x=rtl?box.right-2:box.left+2,y=box.top+box.height/2;
+        if(!handle.contains(document.elementFromPoint(x,y)))continue;
+        const drag=(type,dx)=>handle.dispatchEvent(new PointerEvent(type,{
+          bubbles:true,pointerId:1,pointerType:'mouse',isPrimary:true,buttons:type==='pointerup'?0:1,
+          button:0,clientX:x+(rtl?dx:-dx),clientY:y}));
+        drag('pointerdown',0);drag('pointermove',20);drag('pointermove',width);drag('pointerup',width);
+        break
+      }
+    }
   }
 }
 if(!target.dataset.testid?.endsWith('presentation-audio'))return;
@@ -331,15 +355,24 @@ def collect(engine, stop_event, prompt='', keys=None):
             if kind in indices:
                 item['index']=indices[kind]
                 indices[kind]+=1
+            origin=None
+            if kind=='markdown' and item.get('thread') and getattr(engine,'current_acc_id',None):
+                origin=dict(account=engine.current_acc_id,thread=item['thread'],card=item.get('cardId'))
             try:
                 if count>6 or limit<=0:
                     raise ValueError('turn limit')
                 part=fetch_item(engine,item,limit,stopped,keys)
+                if origin:part['origin']=origin
                 limit-=sum(len(part.get(k,''))*3//4 for k in ('data','cover','icon','preview'))+len(part.get('text','').encode())
                 result.append(part)
             except Exception:
                 label=item.get('name') or {'audio':'语音','space':'空间'}.get(kind,'文件')
-                result.append(dict(kind='notice',text=label+'未能取回，请在 Muse 查看原件。'))
+                if origin and origin['card'] and count<=6:
+                    # A slow download must not suppress the verified file card.
+                    # Its editor can still read the source on demand.
+                    result.append(dict(kind='markdown',name=label,origin=origin))
+                else:
+                    result.append(dict(kind='notice',text=label+'未能取回，请在 Muse 查看原件。'))
     return result
 
 
@@ -366,7 +399,11 @@ STATUS = r"""((prompt,started,open,title,seen,canOpen,reading)=>{
  if(open){
    if(!dialog)return {...out,_closed:true};
    const compact=s=>s.replace(/\s+/g,'');
-   const taskHeading=dialog.querySelector('h1,[data-testid="task-title"]')||[...dialog.querySelectorAll('h2')].find(h=>/^(进行中|已完成|未完成|已屏蔽|Blocked|In progress|Completed|Failed)\s/i.test(h.innerText));
+   // A Markdown preview can contain its own h1. Only the dialog header
+   // identifies the task, never the title of a document inside its detail.
+   const headings=[...dialog.querySelectorAll('h1,h2,[data-testid="task-title"]')].filter(h=>
+     !h.closest('[data-testid^="hatch-chat-file-card-"],[hidden],[aria-hidden=true]')&&h.getClientRects().length);
+   const taskHeading=headings.find(h=>h.dataset.testid==='task-title')||headings.find(h=>/^(进行中|已完成|未完成|已屏蔽|Blocked|In progress|Completed|Failed|已取消|失败|Cancelled)\s/i.test(h.innerText))||headings.find(h=>h.tagName==='H1');
    if(!title||!compact(taskHeading?.innerText||dialog.innerText).includes(compact(title)))return out;
    const buttons=[...dialog.querySelectorAll('button.items-start')].filter(b=>b.innerText.trim()&&b.getClientRects().length);
    if(!buttons.length)return out;
@@ -400,6 +437,20 @@ STATUS = r"""((prompt,started,open,title,seen,canOpen,reading)=>{
      steps.push(label)
    }
    out.steps=steps;
+   // The native activity footer is a sibling of the last step wrapper in
+   // each group. Keep it out of the button indices used for detail/media reads.
+   out.generating={};
+   if(!state||/^(进行中|In progress)$/i.test(state)){
+     for(const {b,index} of rows){
+       const footer=b.parentElement.nextElementSibling;
+       if(!footer?.matches('div.items-start')||footer.querySelector('button,[role=button]'))continue;
+       const text=footer.querySelector('span.text-footnote');
+       if(!text?.getClientRects().length||text.closest('[hidden],[aria-hidden=true]')||
+          getComputedStyle(text).visibility!=='visible')continue;
+       const label=clean(text.innerText);
+       if(/^(正在生成|Generating)(?:\.{3}|…)?$/i.test(label))out.generating[index]=label
+     }
+   }
    if(pane){
      const heading=clean(pane.innerText.split('\n').find(s=>s.trim())||'');
      const marked=rows.find(({b})=>b.matches('[aria-selected=true],[aria-pressed=true],[data-state=active],[aria-current=step]')||
@@ -412,7 +463,30 @@ STATUS = r"""((prompt,started,open,title,seen,canOpen,reading)=>{
        const {index,label}=selected;
        // Serialize visible semantics only. Never insert source HTML, link targets
        // or event handlers into the workbench.
+       // A file preview is an attachment, not another paragraph of the summary.
+       const documents=[],cards=new Set();
+       const thread=location.pathname.match(/^\/thread\/([\w-]+)$/)?.[1];
+       if(thread)for(const el of pane.querySelectorAll('[data-testid^="hatch-chat-file-card-"]')){
+         if(!el.getClientRects().length||el.closest('[hidden],[aria-hidden=true]')||
+            getComputedStyle(el).visibility!=='visible'||documents.length>=6)continue;
+         const card=el.dataset.testid;
+         const hex=card.match(/^hatch-chat-file-card-((?:[\da-f]{2}){1,2048})$/i)?.[1];
+         if(!hex)continue;
+         const name=new TextDecoder().decode(Uint8Array.from(hex.match(/../g),x=>parseInt(x,16))).split('/').pop();
+         if(!/\.m(?:d|arkdown)$/i.test(name))continue;
+         const lines=[];
+         for(const part of el.querySelectorAll('h1,h2,h3,p:not(td p,th p),tr,li,pre')){
+           if(lines.length>=20)break;
+           if(part.tagName==='TR'){
+             lines.push('| '+[...part.cells].map(cell=>cell.innerText.replaceAll('|','\\|')).join(' | ')+' |');
+             if(part.querySelector('th'))lines.push('|'+ '---|'.repeat(part.cells.length))
+           }else lines.push((/^H/.test(part.tagName)?'#'.repeat(+part.tagName[1])+' ':'')+part.innerText)
+         }
+         documents.push({name,origin:{thread,card,task:title},preview:lines.join('\n').slice(0,1800)});
+         cards.add(el)
+       }
        const render=n=>{
+         if(cards.has(n))return '';
          if(n.nodeType===3)return n.data.replace(/\s+/g,' ');
          if(n.nodeType!==1||n.matches('script,style,button,svg,img,video,audio,[hidden],[aria-hidden=true]')||
             getComputedStyle(n).display==='none'||getComputedStyle(n).visibility==='hidden')return '';
@@ -436,6 +510,8 @@ STATUS = r"""((prompt,started,open,title,seen,canOpen,reading)=>{
        const media=[];
        const videoPane=/视频|video|\.(mp4|mov|webm)\b/i.test(label+' '+body);
        for(const el of pane.querySelectorAll('img,video,audio')){
+         // A document's glyph and preview belong to its card, not the gallery.
+         if(el.closest('[data-testid^="hatch-chat-file-card-"]'))continue;
          if(!el.getClientRects().length||getComputedStyle(el).visibility==='hidden'||el.closest('[aria-hidden=true],[hidden]'))continue;
          const src=el.currentSrc||el.src||el.querySelector('source')?.src;
          if(!src||src.length>2_000_000||media.some(a=>a.src===src))continue;
@@ -447,10 +523,11 @@ STATUS = r"""((prompt,started,open,title,seen,canOpen,reading)=>{
          media.push({kind,src,poster,name:(el.alt||'').slice(0,160)});
          if(media.length>=24)break
        }
-       if(body||media.length||summary){
+       if(body||media.length||documents.length||summary){
          out.detail={index,label,body:body.slice(0,32000)};
          if(heading&&heading!==label&&heading.length<=540)out.detail.heading=heading;
          if(media.length)out.detail._media=media;
+         if(documents.length)out.detail.documents=documents;
          // A named Muse play button initially contains only a poster.
          // Only activate inline playback for the exact file in this step.
          // Never click a link, approval, or an unrelated result in a summary.
@@ -796,6 +873,7 @@ class Monitor:
         self.started=int(time.time()*1000)
         self.next=0
         self.open=False
+        self.panel_ready=False
         self.last={}
         self.details={}
         self.pending=False
@@ -820,7 +898,9 @@ class Monitor:
             else:time.sleep(.125)
             more=self.sample(final=True)
             if more:change.update(more)
-            if not self.pending and not more:break
+            # A newly opened official dialog can first render an empty shell.
+            # No delta during that mount does not mean the prior state is final.
+            if self.panel_ready and not self.pending and not more:break
         return change
 
     def align(self,steps):
@@ -846,6 +926,7 @@ class Monitor:
         if now<self.next and not final:
             return
         self.next=now+.7
+        self.panel_ready=False
         try:
             page=self.engine.page
             if not page:
@@ -857,7 +938,8 @@ class Monitor:
             info=page.js(STATUS+'(...'+args+')',timeout=3)
             if not isinstance(info,dict):
                 return
-            if info.pop('_closed',False):self.open=False
+            if info.pop('_closed',False) and not final:self.open=False
+            self.panel_ready=bool(info.get('steps') and info.get('task_state'))
             if info.pop('open',False):
                 if self.last.get('title')!=info.get('title'):
                     if self.last.get('steps'):
@@ -901,7 +983,11 @@ class Monitor:
                 if prev and prev['label']==detail['label'] and prev.get('assets') and not detail.get('assets'):
                     detail['assets']=prev['assets']
                 if not detail.get('body') and prev:detail['body']=prev.get('body','')
-                if detail.get('body') or detail.get('assets'):
+                for doc in detail.get('documents',[]):
+                    doc['origin']['account']=self.engine.current_acc_id
+                if prev and prev.get('documents') and not detail.get('documents'):
+                    detail['documents']=prev['documents']
+                if detail.get('body') or detail.get('assets') or detail.get('documents'):
                     # Bound repeated SSE snapshots on large, verbose tasks.
                     used=sum(len(d.get('body','')) for i,d in self.details.items() if i!=index)
                     # Reserve space for late tool failures on very long timelines.
@@ -911,12 +997,15 @@ class Monitor:
                     info['details']=list(self.details.values())
             reset=info.pop('reset',False)
             fresh={k:v for k,v in info.items() if (v or k=='details') and self.last.get(k)!=v}
+            # Propagate disappearance even when the buttons have not changed.
+            if 'generating' in info and not info['generating'] and self.last.get('generating'):
+                fresh['generating']={}
             # An idle avatar clears the previous action even while the media
             # worker is still waiting for a playable file.
             if 'status' in info and not info['status'] and self.last.get('status'):
                 fresh['status']=''
             if reset:
-                fresh.update(steps=[],details=[],description=info.get('description',''))
+                fresh.update(steps=[],details=[],generating={},description=info.get('description',''))
             self.last.update(fresh)
             if self.open and not final:
                 if 'steps' in fresh or 'details' in fresh:

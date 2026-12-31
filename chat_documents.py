@@ -79,6 +79,217 @@ def attach_documents(app, auth):
             gate.release()
 
 
+# Match the same file card in the same authenticated thread, then use Muse's
+# own source editor. Never execute document text or send it as a chat prompt.
+EDITOR = r"""(async ({target,card,task,action,previous,text})=>{
+ const sleep=ms=>new Promise(ok=>setTimeout(ok,ms));
+ const wait=async(fn,ms=6000)=>{
+   for(let end=Date.now()+ms;Date.now()<end;){
+     if(location.origin+location.pathname!==target)throw Error('thread');
+     const found=fn();if(found)return found;
+     await sleep(120)
+   }
+ };
+ const get=id=>document.querySelector('[data-testid="hatch-file-editor-'+id+'"]');
+ let scope=document;
+ const match=()=>[...scope.querySelectorAll('[data-testid="'+card+'"]')].find(e=>
+   e.getClientRects().length&&!e.closest('nav,aside,form,[hidden],[aria-hidden=true],[class*=chat-user-bubble]'));
+ if(!await wait(match,task?3500:14000)&&task){
+   // Some documents are presented only on the native task summary.
+   const tasks=[...document.querySelectorAll('[data-testid=hatch-status-panel-sliding-surface] button.items-start')]
+     .filter(b=>b.innerText.split('\n')[0].trim()===task);
+   if(tasks.length===1){
+     tasks[0].click();
+     const dialog=await wait(()=>document.querySelector('[role=dialog]'));
+     if(dialog){scope=dialog;await wait(match)}
+   }
+ }
+ await sleep(650);
+ const item=match();
+ if(!item||get('header'))return {error:'找不到原会话中的文件卡片。'};
+ item.click();
+ let name=await wait(()=>get('file-name'),3600);
+ if(!name&&!get('header')&&match()){
+   match().click();
+   name=await wait(()=>get('file-name'))
+ }
+ if(!name)return {error:'无法打开 Muse 编辑器。'};
+ const file=name.ariaLabel||name.innerText.trim();
+ const same=()=>location.origin+location.pathname===target&&get('file-name')===name&&
+   (name.ariaLabel||name.innerText.trim())===file;
+ const menu=async key=>{
+   const more=await wait(()=>get('more-actions'));
+   if(!more||!same())return false;
+   for(const type of ['pointerdown','pointerup'])
+     more.dispatchEvent(new PointerEvent(type,{bubbles:true,pointerType:'mouse',button:0,buttons:1}));
+   more.click();
+   const action=await wait(()=>get(key));
+   if(!action||!same())return false;
+   action.click();return true
+ };
+ if(!get('textarea')&&!await menu('view-source'))return {error:'此文件未提供源码。'};
+ const input=await wait(()=>get('textarea'));
+ if(!input||!same())return {error:'无法核对原文件。'};
+ if(action==='read')return {text:input.value};
+ if(input.value!==previous.replace(/\r\n?/g,'\n'))return {error:'Muse 原文件已更改，请下载当前草稿后重新打开核对。'};
+ if(action==='save'){
+   const next=text.replace(/\r\n?/g,'\n');
+   if(next===input.value)return {text:next};
+   if(input.readOnly||input.disabled)return {error:'Muse 原文件为只读。'};
+   Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,'value').set.call(input,next);
+   input.dispatchEvent(new Event('input',{bubbles:true}));
+   const save=await wait(()=>get('save')&&!get('save').disabled&&get('save'));
+   if(!save||!same()||input.value!==next)return {error:'未能核对更改，未提交保存。'};
+   save.click();
+   if(await wait(()=>!get('save'),12000))return {text:next};
+ }else if(action==='delete'&&await menu('delete')){
+   const modal=await wait(()=>[...document.querySelectorAll('[role=dialog],[role=alertdialog]')]
+     .find(d=>d.innerText.includes(file)&&/无法撤销|cannot be undone/i.test(d.innerText)));
+   const confirm=modal&&[...modal.querySelectorAll('button')].find(b=>/^(删除|Delete)$/i.test(b.innerText.trim()));
+   if(!confirm||!same())return {error:'无法核对 Muse 删除确认。'};
+   confirm.click();
+   if(await wait(()=>!modal.isConnected&&!get('header'),12000))return {deleted:true};
+ }
+ return {error:'未收到 Muse 操作确认，请核对原件。'}
+})"""
+
+
+def edit_markdown(engine, doc):
+    import json
+    import time
+    target='https://muse.ai/thread/'+doc.thread
+    page=engine.page
+
+    def visit(action):
+        page.send('Page.navigate',{'url':'about:blank'})
+        page.send('Page.navigate',{'url':target})
+        for _ in range(100):
+            time.sleep(.15)
+            if engine.current_acc_id != doc.account:
+                break
+            try:
+                if page.js('location.origin+location.pathname==='+json.dumps(target)+
+                           '&&!!document.querySelector("textarea")',timeout=2):
+                    args=dict(target=target,card=doc.card,task=doc.task,action=action,previous=doc.previous,text=doc.text)
+                    break
+            except Exception:
+                continue
+        else:
+            raise ValueError('thread')
+        if engine.current_acc_id!=doc.account:
+            raise ValueError('account')
+        return page.js(EDITOR+'('+json.dumps(args)+')',await_promise=True,timeout=55)
+
+    result=visit(doc.action)
+    if doc.action=='save' and result and 'text' in result:
+        time.sleep(.4)
+        check=visit('read')
+        if check!=result:
+            return {'error':'未能从 Muse 重新读取相同内容，请检查原文件。'}
+    return result
+
+
+def attach_markdown(api):
+    import re
+    import threading
+    from typing import Literal
+    from fastapi import Body, Depends, HTTPException, Response
+    from pydantic import BaseModel, Field
+
+    class Document(BaseModel):
+        account: str = Field(min_length=1,max_length=160)
+        thread: str = Field(pattern=r'^[a-zA-Z0-9_-]{1,160}$')
+        card: str = Field(pattern=r'^hatch-chat-file-card-([a-fA-F0-9]{2}){1,2048}$')
+        task: str = Field(default='',max_length=120)
+        action: Literal['read','save','delete']
+        previous: str = Field(default='',max_length=1048576)
+        text: str = Field(default='',max_length=1048576)
+
+    @api.app.post('/studio-chat/markdown',include_in_schema=False)
+    def markdown(doc:Document,_=Depends(api.auth)):
+        path=bytes.fromhex(doc.card.rsplit('-',1)[1])
+        if not re.search(rb'\.(?:md|markdown)$',path,re.I) or doc.thread=='new':
+            raise HTTPException(400,'无效的 Markdown 文件。')
+        if len(doc.text.encode())>1048576:
+            raise HTTPException(413,'文档不能超过 1 MiB。')
+        try:
+            acc=api.ACCOUNT_POOL.acquire(account_id=doc.account,record_use=False,timeout=3)
+        except (api.MuseGenerationError,api.MuseAuthError):
+            raise HTTPException(409,'原账号暂不可用，请稍后重试。')
+        try:
+            if acc['id']!=doc.account or not acc.get('enabled',True):
+                raise HTTPException(409,'无法核对原账号。')
+            try:
+                api._bind_account_proxy(acc)
+                api.engine.start()
+                api.engine.ensure_page(acc['cookies'],acc.get('cookies_exp'),account_id=doc.account)
+                result=edit_markdown(api.engine,doc)
+            finally:
+                try:api.engine.close_current_page()
+                finally:api._clear_account_proxy()
+            if not isinstance(result,dict) or not (isinstance(result.get('text'),str) or result.get('deleted') is True):
+                raise HTTPException(409,(result or {}).get('error') or 'Muse 未返回文件。')
+            return result
+        except HTTPException:
+            raise
+        except Exception:
+            raise HTTPException(502,'未能确认 Muse 原文件状态，请核对原件。')
+        finally:
+            api.ACCOUNT_POOL.release(acc['id'])
+
+
+    printing=threading.BoundedSemaphore(2)
+
+    @api.app.post('/studio-chat/markdown-pdf',include_in_schema=False)
+    def print_pdf(blocks:list[list | str]=Body(...),_=Depends(api.auth)):
+        if not printing.acquire(False):
+            raise HTTPException(429,'正在导出其他文档，请稍后再试。')
+        try:
+            pdf=markdown_pdf(api.CFG.chromium,blocks)
+            return Response(pdf,media_type='application/pdf')
+        except Exception:
+            raise HTTPException(422,'PDF 导出失败，请尝试打印。')
+        finally:
+            printing.release()
+
+
+def markdown_pdf(chromium, blocks):
+    """Render a detached, text-only tree. No HTML, URLs or scripts from the client."""
+    import html
+    import tempfile
+    tags={'p','h1','h2','h3','h4','h5','h6','ol','ul','li','blockquote','strong',
+          'em','span','code','pre','br','div','table','tbody','thead','tr','th','td','hr'}
+    def render(item,depth=0):
+        if isinstance(item,str):
+            return html.escape(item)
+        tag,*children=item
+        if depth>18 or tag not in tags:
+            raise ValueError
+        return '<'+tag+'>'+''.join(render(n,depth+1) for n in children)+'</'+tag+'>'
+    page="""<!doctype html><meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">
+<style>@page{size:A4;margin:18mm}body{font:11pt/1.6 "Microsoft YaHei",sans-serif;overflow-wrap:anywhere}
+table{width:100%;border-collapse:collapse;text-align:left;font-size:10pt}
+td,th{padding:6px;border-bottom:1px solid #ddd}tr{break-inside:avoid}
+h1,h2,h3{break-after:avoid}pre{white-space:pre-wrap}code{background:#eee}</style>"""
+    page+=''.join(render(item) for item in blocks)
+    if len(page)>4_000_000:
+        raise ValueError
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+        source=Path(tmp)/'document.html'
+        source.write_text(page,encoding='utf-8')
+        target=source.with_suffix('.pdf')
+        subprocess.run([chromium,'--headless=new','--disable-gpu','--no-first-run',
+                        '--disable-background-networking','--disable-extensions','--no-pdf-header-footer',
+                        '--user-data-dir='+str(Path(tmp)/'profile'),'--print-to-pdf='+str(target),
+                        source.as_uri()],timeout=35,check=True,capture_output=True,
+                       creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+        result=target.read_bytes()
+        if not result.startswith(b'%PDF-'):
+            raise ValueError
+        return result
+
+
 if __name__ == '__main__':
     try:
         sys.stdout.buffer.write(body(sys.stdin.buffer.read(), sys.argv[1]).encode('utf-8'))

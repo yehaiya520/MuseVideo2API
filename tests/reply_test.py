@@ -167,6 +167,24 @@ def test_linked_tasks():
 
 test_linked_tasks()
 
+def test_slow_task_dialog():
+    # A resumed task can be absent, then show a shell before the real steps.
+    engine=Mock()
+    task=dict(title='核对配色',task_state='已完成',steps=['已开始','已完成'],generating={})
+    engine.page.js.side_effect=[dict(open=True,title=task['title']),dict(_closed=True),
+                                dict(status=''),task.copy(),task.copy()]
+    monitor=rw.Monitor(engine,task['title'])
+    monitor.last.update(title=task['title'],task_state='进行中',steps=['已开始'],generating={0:'正在生成...'})
+    with patch.object(rw.time,'sleep'):
+        delta=monitor.finish_sample()
+    assert delta['task_state']=='已完成' and delta['steps']==task['steps']
+    assert delta['generating']=={} and not monitor.last['generating']
+    assert engine.page.js.call_count==5
+    assert sum('"resume"' in call.args[0].split('(...')[-1] and ', false,' in call.args[0].split('(...')[-1]
+               for call in engine.page.js.call_args_list)==1
+
+test_slow_task_dialog()
+
 root=Path(sys.argv[1]).resolve() if len(sys.argv)>1 else Path(__file__).resolve().parents[1]/'.local/muse2api-main'
 with tempfile.TemporaryDirectory() as tmp:
     os.environ.update(MUSE2API_HOME=tmp,MUSE2API_HOME_DIR=tmp,MUSE2API_PROFILE_ROOT=tmp)
@@ -225,6 +243,33 @@ with tempfile.TemporaryDirectory() as tmp:
         assert not sample('另一任务').get('steps')
         assert sample('核实素材参数')['detail']==dict(index=1,label='检查时长',body='15 秒')
         assert sample('核实素材参数')['detail']==dict(index=0,label='检查素材',body='实测尺寸为 720×960。')
+        # Non-interactive, independently disappearing native group footers.
+        page.set_content("""<div role="dialog"><h2>进行中<br>核实素材参数</h2>
+          <div style="display:flex"><div style="width:200px">
+            <div><div><button style="width:190px" class="items-start">已委托重绘</button></div>
+              <div id="progress" class="flex items-start"><svg height="20"></svg>
+              <div><span class="text-footnote">正在生成...</span></div></div></div>
+            <div>子智能体 01</div><section>
+              <div><button class="items-start">检查素材</button></div>
+              <div class="items-start" hidden><span class="text-footnote">Generating…</span></div>
+            </section>
+          </div><article style="width:400px"><h3>检查素材</h3>
+            <div class="items-start"><span class="text-footnote">正在生成...</span></div>
+          </article></div></div>""")
+        assert not sample('另一任务').get('generating')
+        mon=rw.Monitor(SimpleNamespace(page=SimpleNamespace(js=lambda script,**kw:page.evaluate(script))),'核实素材参数')
+        mon.open=True
+        mon.last={'title':'核实素材参数'}
+        change=mon.sample(final=True)
+        assert change['steps']==['已委托重绘','子智能体 01','检查素材'],change
+        assert change['generating']=={'0':'正在生成...'} and change['details'][0]['index']==2,change
+        page.eval_on_selector('#progress',"el=>el.remove()")
+        assert mon.sample(final=True)=={'generating':{}}
+        assert not mon.sample(final=True)
+        page.eval_on_selector('section [hidden]',"el=>el.hidden=false")
+        assert mon.sample(final=True)=={'generating':{'2':'Generating…'}}
+        page.eval_on_selector('h2',"el=>el.firstChild.data='已完成'")
+        assert mon.sample(final=True)['generating']=={}
         page.set_content("""<div role="dialog"><h2>已完成<br>核实素材参数</h2>
           <div style="display:flex"><div style="width:200px">
             <button class="items-start" aria-pressed="true" style="width:190px">已完成</button>
@@ -361,13 +406,28 @@ with tempfile.TemporaryDirectory() as tmp:
         page.evaluate("""()=>{
             const card=document.querySelector('span');
             card.innerHTML='制作简报<br>MD';
+            const panel=document.createElement('aside');
+            panel.dataset.testid='hatch-status-panel-sliding-surface';
+            panel.style.width='310px';
+            const handle=document.createElement('div');
+            handle.style='position:fixed;right:0;bottom:0;width:16px;height:60px';
+            handle.dataset.testid='hatch-status-panel-open-drag-handle';
+            document.body.append(panel);
+            window.drags=[];
+            handle.onpointerdown=e=>window.drags.push(e.clientX);
+            handle.onpointerup=e=>{window.drags.push(e.clientX);handle.replaceWith(panel)};
             window.clicks=0;
             card.onclick=()=>{
               window.clicks++;
+              panel.remove();handle.remove();
               document.body.insertAdjacentHTML('beforeend',
-                '<div data-testid="hatch-file-editor-file-name">制作简报</div>'+
+                '<section><div data-testid="hatch-file-editor-file-name">制作简报</div>'+
                 '<button data-testid="hatch-file-editor-more-actions"></button>'+
-                '<button data-testid="hatch-file-editor-download" onclick="window.saveDoc()"></button>')
+                '<button data-testid="hatch-file-editor-download" onclick="window.saveDoc()"></button>'+
+                '<button data-testid="hatch-file-editor-close"></button></section>');
+              document.querySelector('[data-testid=hatch-file-editor-close]').onclick=e=>{
+                e.target.parentNode.remove();document.body.append(handle)
+              }
             }
         }""")
         with tempfile.TemporaryDirectory() as tmp:
@@ -382,6 +442,13 @@ with tempfile.TemporaryDirectory() as tmp:
             assert page.evaluate('window.clicks')==0
             assert read_doc(item)==dict(kind='markdown',name='brief.md',text='原文')
             assert page.evaluate('window.clicks')==1
+            start,end=page.evaluate('window.drags')
+            assert start-end==310
+            # An already collapsed panel must stay collapsed on another download.
+            page.evaluate("document.querySelector('[data-testid=hatch-status-panel-sliding-surface]').remove()")
+            (Path(tmp)/'制作简报 (1).md').unlink()
+            assert read_doc(item)['text']=='原文'
+            assert page.evaluate('window.drags')==[start,end]
         page.set_content('<div class="hatch-chat-groupable-bubble chat-user-bubble">生成表格</div>'
             '<div class="hatch-chat-groupable-bubble hatch-agent-bubble-bg">已生成</div>'
             '<div data-testid="hatch-chat-attachment-presentation-file">'
