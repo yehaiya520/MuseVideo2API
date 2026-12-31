@@ -10,9 +10,12 @@ from delivery import CAPTION_MATCH, FILE_GROUPS
 
 # A single Muse request may span several sends. Check the entire ordered
 # sequence before opening a card. Never open links found in message text.
-TURN_USERS = r"""(keys=>{
+USER_SELECTORS = r"""
  const user='.hatch-chat-groupable-bubble[class*=chat-user-bubble],.hatch-chat-groupable-bubble[class*=hatch-user-bubble-bg],[data-message-author-role=user]';
  const outside='aside,nav,form,dialog,[role=dialog],[hidden],[aria-hidden=true],[class*="group/status-avatar"],[data-testid^=hatch-status-panel],[data-testid^=hatch-side-chats]';
+"""
+TURN_USERS = r"""(keys=>{
+ __SELECTORS__
  const groups=keys.some(k=>k?.attachment!=null)?__GROUPS__:[];
  const users=[...document.querySelectorAll(user)].filter(e=>!e.closest(outside))
    .concat(keys.map(k=>groups[k?.attachment]).filter(Boolean))
@@ -25,7 +28,7 @@ TURN_USERS = r"""(keys=>{
    return matches(s)||matches(plain)
  }))return null;
  return users
-})""".replace('__GROUPS__',FILE_GROUPS).replace('__CAPTION__',CAPTION_MATCH)
+})""".replace('__SELECTORS__',USER_SELECTORS).replace('__GROUPS__',FILE_GROUPS).replace('__CAPTION__',CAPTION_MATCH)
 
 SCAN = r"""
 const outside='form,aside,nav,dialog,[role=dialog],[hidden],[aria-hidden=true],[data-testid^=hatch-status-panel],[data-testid^=hatch-side-chats]';
@@ -51,7 +54,11 @@ for(const [index,el] of parts.entries()){
     if(!card){result.push({kind:'notice',text:'文件卡片无法识别，请在 Muse 查看原件。'});continue}
     const id=card.dataset.testid.split('-').pop();
     const name=new TextDecoder().decode(Uint8Array.from(id.match(/[a-f0-9]{2}/gi)||[],s=>parseInt(s,16))).split('/').pop();
-    result.push({kind:/\.(md|markdown)$/i.test(name)?'markdown':'document',index:slot,name});
+    // Muse may show a localized document title instead of the storage name.
+    const lines=card.innerText.trim().split(/\n+/);
+    const title=/^md$/i.test(lines.at(-1))?lines.at(-2)?.trim():'';
+    result.push({kind:/\.(md|markdown)$/i.test(name)?'markdown':'document',index:slot,name,
+      cardId:card.dataset.testid,title:title||''});
   }else if(el.dataset.testid?.endsWith('presentation-audio')){
     result.push({kind:'audio',index});
   }else{
@@ -80,16 +87,20 @@ async function waitFor(fn){
 const byId=id=>document.querySelector('[data-testid="hatch-file-editor-'+id+'"]');
 if(target.dataset.testid?.endsWith('presentation-file')){
   const card=target.querySelector('[data-testid^="hatch-chat-file-card-"]');
-  if(!card)return;
+  const {cardId,name,title}=FILEMETA;
+  if(!card||card.dataset.testid!==cardId||byId('file-name'))return;
+  const names=[name,name.replace(/\.[^.]+$/,'')];
+  if(title)names.push(title);
+  const matches=()=>names.includes(byId('file-name')?.innerText.trim());
   card.click();
   try{
-    const more=await waitFor(()=>[FILENAME,FILENAME.replace(/\.[^.]+$/,'')].includes(byId('file-name')?.innerText.trim())&&byId('more-actions'));
+    const more=await waitFor(()=>matches()&&byId('more-actions'));
     if(!more)return 'not-ready';
     more.dispatchEvent(new PointerEvent('pointerdown',{bubbles:true,pointerType:'mouse',button:0,buttons:1}));
     more.dispatchEvent(new PointerEvent('pointerup',{bubbles:true,pointerType:'mouse',button:0}));
     more.click();
     const download=await waitFor(()=>!byId('download')?.disabled&&byId('download'));
-    if(download){download.click();await sleep(400);return 'download'}
+    if(download&&matches()){download.click();await sleep(400);return 'download'}
     return 'not-ready'
   }finally{
     byId('close')?.click();
@@ -211,7 +222,11 @@ def fetch_item(engine, item, limit, stopped, keys=None):
             engine.page.js("""document.querySelector('[data-testid="hatch-space-stage-close"]')?.click()""")
     script = OPEN.replace('INDEX',str(int(item['index']))).replace('LIMIT',str(limit))
     script = script.replace('CARDTYPE',json.dumps('presentation-audio' if item['kind']=='audio' else 'presentation-file'))
-    script = scope(script.replace('FILENAME',json.dumps(item.get('name',''))),keys)
+    title=item.get('title','') if item['kind']=='markdown' else ''
+    if len(title)>200 or title in ('.','..') or re.search(r'[\\/:*?"<>|\x00-\x1f]',title):
+        title=''
+    meta=dict(name=item.get('name',''),cardId=item.get('cardId'),title=title)
+    script = scope(script.replace('FILEMETA',json.dumps(meta)),keys)
     if item['kind']=='audio':
         data = engine.page.js(script, await_promise=True, timeout=12)
         if not isinstance(data,str) or len(data)>limit*4//3+4:
@@ -222,7 +237,9 @@ def fetch_item(engine, item, limit, stopped, keys=None):
     ext=Path(name).suffix.lower()
     if ext not in DOCUMENTS or re.search(r'[\\/:*?"<>|\x00-\x1f]',name):
         raise ValueError('unsupported document')
-    stem=re.escape(Path(name).stem)
+    stems={Path(name).stem.casefold()}
+    if title:
+        stems.add(title.casefold())
     folder = Path(engine.download_dir)
     before = set(folder.iterdir())
     state=engine.page.js(script,await_promise=True,timeout=16)
@@ -236,7 +253,8 @@ def fetch_item(engine, item, limit, stopped, keys=None):
         if stopped():
             break
         for f in set(folder.iterdir())-before:
-            if (f.suffix.lower()!=ext or not re.fullmatch(stem+r'(?: \(\d+\))?',f.stem,re.I)
+            if (f.suffix.lower()!=ext or not any(
+                    re.fullmatch(re.escape(stem)+r'(?: \(\d+\))?',f.stem.casefold()) for stem in stems)
                     or f.is_symlink() or not f.is_file()):
                 continue
             cap=min(limit,1024*1024) if item['kind']=='markdown' else limit

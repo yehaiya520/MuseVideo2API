@@ -15,7 +15,7 @@ from contextvars import ContextVar
 import time
 from fastapi import Depends, HTTPException
 from pydantic import BaseModel, Field
-from reply_widgets import collect, Monitor, TURN_USERS
+from reply_widgets import collect, Monitor, TURN_USERS, USER_SELECTORS
 from delivery import FILE_GROUPS, Receipt, message_key, read_receipts
 
 # Work only on the text of the assistant bubble. Do not mutate the live page,
@@ -166,7 +166,8 @@ class NativeTurn(BaseModel):
     previous_account: str = Field(default='',max_length=256)
     delivery_id: str = Field(default='',pattern=r'^(?:[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})?$')
     previous_thread: str = Field(default='',max_length=160,pattern=r'^[a-zA-Z0-9_-]*$')
-    previous_send: str = Field(default='',max_length=1024)
+    previous_send: str = Field(default='',max_length=65536)
+    previous_proof: str = Field(default='',pattern=r'^(?:[0-9a-f]{64})?$')
     detached: bool = False
     choice_reply: bool = False
     timeout: int | None = Field(default=None,ge=1,le=600)
@@ -722,7 +723,8 @@ REPLY_SNAPSHOT = (r"""((keys,moodsOnly=false)=>{
    return ''
  });
  const thread=location.origin==='https://muse.ai'&&location.pathname.match(/^\/thread\/([a-zA-Z0-9_-]{1,160})$/);
- const binding=thread&&thread[1]!=='new'?{thread:thread[1]}:{};
+ const binding=thread&&thread[1]!=='new'?{thread:thread[1],lastUser:
+   keys.at(-1)?.attachment!=null?null:users.at(-1).innerText}:{};
  const reactions=moods.some(Boolean)?moods:[];
  if(moodsOnly)return {...binding,moods:reactions};
  const user='[data-message-author-role=user],[class*=chat-user-bubble],[class*=hatch-user-bubble-bg]';
@@ -852,6 +854,10 @@ REPLY_SNAPSHOT = (r"""((keys,moodsOnly=false)=>{
 def reply_snapshot(page,keys,*,moods_only=False):
     args=json.dumps(keys)+(',true' if moods_only else '')
     result=page.js(REPLY_SNAPSHOT+'('+args+')',timeout=2 if moods_only else 4)
+    if isinstance(result,dict):
+        latest=result.pop('lastUser',None)
+        if latest and result.get('thread'):
+            result['proof']=thread_proof(result['thread'],latest)
     field='moods' if moods_only else 'texts'
     return result if isinstance(result,dict) and isinstance(result.get(field),list) else None
 
@@ -1166,6 +1172,10 @@ def chat_scheduler(api, inboxes=None):
         # The compatibility endpoint rotates a candidate before acquiring the
         # real lease. Preserve conversation affinity, never force a busy owner.
         account_id=getattr(prompt,'preferred_account',None) or account_id
+        # No caption or history can explain a file-only reply on a different
+        # account. Wait for the owner instead of sending unbound originals.
+        pinned=(prompt.owner if isinstance(prompt,NativePrompt) and
+                getattr(prompt,'previous_thread','') and not prompt.current else None)
         token=_chat_relay.set(relay)
         tried=set()
         switches=0
@@ -1191,12 +1201,17 @@ def chat_scheduler(api, inboxes=None):
                     excluded.update(memory.blocked(resource))
                 if relay.resource=='video':
                     excluded.update(a['id'] for a in api.store.accounts if api.store.is_video_cooling(a))
+                if pinned and not any(a['id']==pinned and a.get('enabled',True) and a.get('cookies')
+                                      and pinned not in excluded for a in api.store.accounts):
+                    if last:break
+                    yield Activity(api.engine,'原会话账号暂不可用',account=pinned,not_sent=True,closed=True)
+                    raise api.MuseGenerationError('工作台未发送附件。原 Muse 会话账号暂不可用，请稍后重试。')
                 if not any(a.get('enabled',True) and a.get('cookies') and a['id'] not in excluded
                            for a in api.store.accounts):
                     break
                 first=not tried
                 try:
-                    acc=api.ACCOUNT_POOL.acquire(preferred_id=account_id if first else None,
+                    acc=api.ACCOUNT_POOL.acquire(account_id=pinned,preferred_id=account_id if first else None,
                         rotate=not first,force_rotate=not first,record_use=False,
                         extra_exclude=excluded,timeout=min(left,1))
                 except api.MuseGenerationError as exc:
@@ -1211,7 +1226,7 @@ def chat_scheduler(api, inboxes=None):
                     api.ACCOUNT_POOL.release(aid)
                     continue
                 try:
-                    if aid in excluded:
+                    if aid in excluded or (pinned and aid!=pinned):
                         break
                     tried.add(aid)
                     relay.sent=relay.delivered=False
@@ -1284,6 +1299,7 @@ def chat_scheduler(api, inboxes=None):
                         else:
                             kind='chat'
                         memory.record(kind,aid)
+                    if pinned:break
                     switches+=1
                     yield Activity(api.engine,'额度不足，正在交接任务',account=aid,handoff=True)
                 except api.MuseAuthError as exc:
@@ -1536,35 +1552,95 @@ class Turn:
         return Revision(suffix(old, full), full)
 
 
+# A handoff posts an envelope, not just the last instruction. Keep only a
+# digest of the latest confirmed visible user bubble, never its private history.
+def plain_user(text):
+    return re.sub(r'^\s*(?:你|您|You)\s*[:：][ \t]*\n+','',text,flags=re.I)
+
+
+def thread_proof(thread,text):
+    body=plain_user(text).replace('\r\n','\n')
+    return hashlib.sha256((thread+'\n'+body).encode()).hexdigest()
+
+
+LAST_USER = (r"""(()=>{
+ __SELECTORS__
+ const users=[...document.querySelectorAll(user)].filter(e=>!e.closest(outside)&&e.getClientRects().length);
+ const last=users.at(-1);
+ const file=__FILES__.filter(e=>!e.closest(outside)&&e.getClientRects().length).at(-1);
+ if(file&&(!last||(last.compareDocumentPosition(file)&4)))return {file:true};
+ return last?{text:last.innerText}:null
+})()""".replace('__SELECTORS__',USER_SELECTORS).replace('__FILES__',FILE_GROUPS))
+
+
+def matches_thread(last, thread, expected, proof):
+    if not isinstance(last,dict):
+        return False
+    if not proof and not expected:
+        return last.get('file') is True
+    text=last.get('text')
+    if not isinstance(text,str) or not text.strip():
+        return False
+    if proof:
+        return thread_proof(thread,text)==proof
+    # Legacy records. Only unwrap our own exact historical context envelope.
+    # A quotation of the instruction somewhere in history is never a match.
+    body=plain_user(text).replace('\r\n','\n')
+    key=''.join(expected.split())
+    if not key:return False
+    if ''.join(body.split())==key:return True
+    if body.startswith('历史对话（仅作上下文）\n'):
+        _,sep,current=body.rpartition('\n\n当前要求（优先）：')
+        return bool(sep and ''.join(current.split())==key)
+    # Muse may prefix a caption with a voice transcript.
+    parts=re.split(r'\n(?:[ \t]*\n)+',body)
+    remaining=len(key)
+    for part in reversed(parts):
+        value=''.join(part.split())
+        remaining-=len(value)
+        if remaining<0 or not key.startswith(value,remaining):return False
+        if not remaining:return True
+    return False
+
+
+class ThreadNotVerified(RuntimeError):
+    pass
+
+
 def restore_thread(engine, original, stop):
-    """The upstream chat entry resets the page before every worker. Reopen
-    only a verified conversation of the same account, before sending once."""
+    """Require the exact account, route and last user message before sending."""
     thread=getattr(original,'previous_thread','')
-    if not thread or getattr(original,'owner',None)!=engine.current_acc_id:
+    if not thread:return
+    if getattr(original,'owner',None)!=engine.current_acc_id:
+        if isinstance(original,NativePrompt) and not original.current:
+            raise ThreadNotVerified('工作台未发送附件。原 Muse 会话账号已变更。')
         return
     if not re.fullmatch(r'[a-zA-Z0-9_-]{1,160}',thread) or thread=='new':
-        raise ValueError('原对话标识无效，未发送消息。')
+        raise ThreadNotVerified('工作台未发送消息。原 Muse 会话标识无效。')
     target='https://muse.ai/thread/'+thread
     page=engine.page
-    key=message_key(original.previous_send)
-    # A verified thread can also end in a file-only message.
-    check='location.origin+location.pathname==='+json.dumps(target)+' && !!document.querySelector("textarea")'
-    if key:
-        check+=' && !!'+TURN_USERS+'('+json.dumps([dict(caption=key)])+')'
-    else:
-        check+=' && !!document.querySelector(".hatch-chat-groupable-bubble,[data-testid^=hatch-chat-attachment]")'
-    if not page.js(check,timeout=2):
-        page.send('Page.navigate',{'url':target})
+    check='location.origin+location.pathname==='+json.dumps(target)+' && !!document.querySelector("textarea") && '+LAST_USER
+    def verified():
+        return engine.current_acc_id==original.owner and matches_thread(
+            page.js(check,timeout=2),thread,original.previous_send,getattr(original,'previous_proof',''))
+    if stop.is_set():return
+    try:ready=verified()
+    except Exception:ready=False
+    if not ready and not stop.is_set():
+        try:
+            page.send('Page.navigate',{'url':target})
+        except Exception as exc:
+            raise ThreadNotVerified('工作台无法打开原 Muse 会话，消息未发送。请稍后重试。') from exc
     deadline=time.monotonic()+25
     while time.monotonic()<deadline and not stop.is_set():
         try:
-            if page.js(check,timeout=2) and engine._wait_ws_ready(page,timeout=2) and page.js(check,timeout=2):
+            if verified() and engine._wait_ws_ready(page,timeout=2) and verified():
                 return
         except Exception:
             pass  # Chromium replaces the execution context during navigation.
         stop.wait(.2)
     if not stop.is_set():
-        raise RuntimeError('未能核对原 Muse 会话，消息未发送。请检查原对话后重试。')
+        raise ThreadNotVerified('工作台未能核对原 Muse 会话，消息未发送。请检查原对话后重试。')
 
 
 def install(api):
@@ -1622,6 +1698,7 @@ def install(api):
             prompt.owner=body.previous_account
             prompt.previous_thread=body.previous_thread
             prompt.previous_send=body.previous_send
+            prompt.previous_proof=body.previous_proof
             prompt.current=current
             prompt.choice_reply=bool(body.choice_reply and current and len(req.messages)>1)
         return await api.chat_completions(req.model_copy(update={'messages':[], 'prompt':prompt}))
@@ -1683,15 +1760,19 @@ def install(api):
         stop_clicked=False
         held=False
         try:
-            if isinstance(prompt,NativePrompt):
-                # Mark the stream started before the first click. A lost receipt
-                # must never cause the upstream worker to repeat an upload.
-                yield Activity(self,'正在上传原件')
             native=bool(turn.relay and getattr(turn.relay.original,'listen',False) and turn.channel)
             turn.native_mode=native
             if native:
-                restore_thread(self,turn.relay.original,stop_event)
+                if getattr(turn.relay.original,'previous_thread','') and turn.relay.original.owner==self.current_acc_id:
+                    yield Activity(self,'正在核对原 Muse 会话')
+                try:
+                    restore_thread(self,turn.relay.original,stop_event)
+                except ThreadNotVerified as exc:
+                    yield Activity(self,'原会话未核实，未发送',not_sent=True,closed=True)
+                    raise api.MuseGenerationError(str(exc)) from exc
                 if stop_event.is_set():return
+            if isinstance(prompt,NativePrompt):
+                yield Activity(self,'正在上传原件')
             events=native_events(turn,prompt,stop_event) if native else original(turn,prompt,timeout,stop_event)
             for event in events:
                 if native and isinstance(event,(Activity,Revision)):
@@ -1828,6 +1909,7 @@ def install(api):
                 turn.moods=message_moods(snapshot,turn.channel.posted_keys)
             yield Activity(self,closed=True,bubbles=(snapshot or {}).get('texts',[]),moods=turn.moods,
                            thread=(snapshot or {}).get('thread') or turn.thread_id,
+                           proof=(snapshot or {}).get('proof',''),
                            layout=turn.videos.layout(snapshot,turn.channel.posted_keys))
             for video in turn.videos.collect(turn,cards,stopped):
                 yield Activity(self,'视频已取回',closed=True,video=video,layout=turn.videos.layout(snapshot,turn.channel.posted_keys))

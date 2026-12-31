@@ -365,13 +365,17 @@ with tempfile.TemporaryDirectory() as temp:
         visits_native.append((kw['account_id'],str(prompt),list(getattr(prompt,'files',[]))))
         yield 'ok'
     api.engine.chat_stream.side_effect=inspect_native
-    async def answer(text='选第二项',detached=False):
+    async def answer(text='选第二项',detached=False,thread='',error=''):
         route=next(r for r in api.app.routes if getattr(r,'path',None)=='/studio-chat/turn')
-        req=rs.NativeTurn(previous_account='id0001',choice_reply=bool(text),detached=detached,files=[data],
+        req=rs.NativeTurn(previous_account='id0001',choice_reply=bool(text),detached=detached,
+                          previous_thread=thread,files=[data]*3 if thread else [data],
                           messages=[dict(role='user',content='原任务'),dict(role='assistant',content='请确认'),
                                     dict(role='user',content=text)])
         reply=await route.dependant.call(req)
-        assert '[DONE]' in ''.join([part async for part in reply.body_iterator])
+        parts=[part[5:].strip() async for part in reply.body_iterator if part.startswith('data:')]
+        if error:
+            assert error in json.loads(parts[-1])['error']['message'],parts
+        else:assert parts[-1]=='[DONE]'
     asyncio.run(answer())
     assert visits_native[-1]==('id0001','选第二项',[])
     asyncio.run(answer(''))
@@ -389,6 +393,21 @@ with tempfile.TemporaryDirectory() as temp:
     api.engine.chat_stream.side_effect=quota_native
     asyncio.run(answer())
     assert visits_native[-2]==('id0001','选第二项',[]) and visits_native[-1]==visits_native[-3]
+    reset(2)
+    api.engine.chat_stream.side_effect=inspect_native
+    pool.busy_accounts.add('id0001')
+    release=threading.Timer(.2,pool.release,args=('id0001',))
+    release.start()
+    before=len(visits_native)
+    try:asyncio.run(answer('',thread='exact'))
+    finally:release.join()
+    assert visits_native[before:]==[('id0001','',[data]*3)]
+    api.engine.chat_stream.side_effect=quota_native
+    asyncio.run(answer('',thread='exact',error='消息额度已耗尽'))
+    assert visits_native[before:]==[('id0001','',[data]*3)]*2
+    asyncio.run(answer('',thread='exact',error='工作台未发送附件'))
+    assert len(visits_native)==before+2  # owner cooling, no blind upload elsewhere
+    print('Busy file-only owner restored once, quota and cooldown never leak originals')
     print('Native affinity, immediate vs detached choice, original-only input, busy and quota fallback passed')
     # P3. Leave the engine's real semaphore, account selection, event queue,
     # worker threads and cleanup intact. Substitute network I/O and disk writes.

@@ -306,6 +306,7 @@ with tempfile.TemporaryDirectory() as tmp:
             page.locator('.chat-user-bubble').last.evaluate('(e,s)=>e.textContent=s','你：\n\nThank you.'+sep+'查收附件')
             assert page.evaluate(RECEIPTS,keys)[1].get('reply')=='收到三份'
             assert not page.evaluate(RECEIPTS,[{'caption':'附件'}])[0]['current']
+        assert page.evaluate(rs.LAST_USER)=={'file':True}
         # File-only first message, then a second question. Cards on either
         # side belong to this request, but earlier files/options do not.
         def card(name):
@@ -320,6 +321,32 @@ with tempfile.TemporaryDirectory() as tmp:
         assert [(x['name'],x['index']) for x in files]==[('a.csv',0),('a.pdf',1),('简报.md',2)],files
         assert page.evaluate(rw.scope(rw.INSPECT,['不属于本轮']))==[]
         assert page.evaluate(rw.scope(rw.INSPECT,['再来一份']))[0]['name']=='简报.md'
+        assert page.evaluate(rs.LAST_USER)=={'text':'再来一份'}
+        page.set_content('<div data-message-author-role="user">本轮</div>'+card('brief.md'))
+        page.evaluate("""()=>{
+            const card=document.querySelector('span');
+            card.innerHTML='制作简报<br>MD';
+            window.clicks=0;
+            card.onclick=()=>{
+              window.clicks++;
+              document.body.insertAdjacentHTML('beforeend',
+                '<div data-testid="hatch-file-editor-file-name">制作简报</div>'+
+                '<button data-testid="hatch-file-editor-more-actions"></button>'+
+                '<button data-testid="hatch-file-editor-download" onclick="window.saveDoc()"></button>')
+            }
+        }""")
+        with tempfile.TemporaryDirectory() as tmp:
+            page.expose_function('saveDoc',lambda:(Path(tmp)/'制作简报 (1).md').write_bytes('原文'.encode()))
+            doc_engine=SimpleNamespace(download_dir=tmp,page=SimpleNamespace(js=lambda src,**kw:page.evaluate(src)))
+            item=page.evaluate(rw.scope(rw.INSPECT,['本轮']))[0]
+            assert item['name']=='brief.md' and item['title']=='制作简报'
+            def read_doc(data):return rw.fetch_item(doc_engine,data,1024,lambda:False,['本轮'])
+            try:read_doc(dict(item,cardId='other'))
+            except ValueError:pass
+            else:raise AssertionError('stale card accepted')
+            assert page.evaluate('window.clicks')==0
+            assert read_doc(item)==dict(kind='markdown',name='brief.md',text='原文')
+            assert page.evaluate('window.clicks')==1
         page.set_content('<div class="hatch-chat-groupable-bubble chat-user-bubble">生成表格</div>'
             '<div class="hatch-chat-groupable-bubble hatch-agent-bubble-bg">已生成</div>'
             '<div data-testid="hatch-chat-attachment-presentation-file">'
@@ -610,10 +637,25 @@ with tempfile.TemporaryDirectory() as tmp:
         page.send.assert_not_called()
         page.js.assert_not_called()
         worker.current_acc_id='first'
-        page.js.side_effect=[False,True,True]
+        page.js.side_effect=[False,{'text':'收尾'},{'text':'收尾'}]
         rs.restore_thread(worker,context,threading.Event())
         page.send.assert_called_once_with('Page.navigate',{'url':'https://muse.ai/thread/sample-1'})
-        assert json.dumps([dict(caption='收尾')]) in page.js.call_args.args[0]
+        assert 'https://muse.ai/thread/sample-1' in page.js.call_args.args[0]
+        wrapped='你：\n历史对话（仅作上下文）\n旧的要求\n\n当前要求（优先）：收 尾'
+        def matches(text,key='收尾',proof=''):
+            return rs.matches_thread(dict(text=text),'sample-1',key,proof)
+        assert matches(wrapped) and matches('转录\n\n收尾') and matches('You:\n收尾')
+        assert not matches(wrapped+'！') and not matches('早先说收尾')
+        assert not matches(wrapped.replace('旧的要求','收尾').replace('收 尾','其他'))
+        long='甲'*600
+        proof=rs.thread_proof('sample-1',long+'乙')
+        assert matches(long+'乙',long+'乙',proof)
+        assert not matches(long+'丙',long+'乙',proof)
+        assert not matches(long+' 乙',long+'乙',proof)
+        assert not matches(long+'乙',long[:512])
+        assert not rs.matches_thread({'text':long+'乙'},'other',long+'乙',proof)
+        assert rs.matches_thread({'file':True},'sample-1','','')
+        assert not matches('别的消息','')
         page.js.side_effect=None
         page.js.return_value=False
         with patch('time.monotonic',side_effect=[0,30]):

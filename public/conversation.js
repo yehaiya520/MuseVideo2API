@@ -1582,9 +1582,11 @@
      }
    }
  }
- function bindThread(r,account,id){
+ function bindThread(r,account,id,proof){
    if(!account||account!==r.account||typeof id!=='string'||id==='new'||!/^[\w-]{1,160}$/.test(id))return;
-   r.thread={account,id}
+   if(proof===undefined&&r.thread?.account===account&&r.thread.id===id)return;
+   r.thread={account,id};
+   if(typeof proof==='string'&&/^[a-f0-9]{64}$/.test(proof))r.thread.proof=proof
  }
  function activity(r,info){
    if(typeof info.official_notice==='string'&&info.official_notice){
@@ -1646,9 +1648,10 @@
      }
      drawFollowups(r)
    }
-   if(info.thread)bindThread(r,info.account,info.thread);
+   if(info.thread)bindThread(r,info.account,info.thread,info.proof);
+   if(info.not_sent===true)r.notSent=true;
    if(info.stopped)r.stopped=true;
-   if(info.assignment||info.thread||info.stopped)save(r);
+   if(info.assignment||info.thread||info.stopped||info.not_sent)save(r);
    if(info.inbox)listen(r,info.inbox);
    if(info.waiting&&r===activeTurn&&!waitNotice.parentNode)badge.append(waitNotice);
    const structure=Array.isArray(info.layout?.styles)||Array.isArray(info.bubbles)&&info.bubbles.length;
@@ -3325,12 +3328,26 @@
    const body={messages,delivery_id:r.deliveryId,previous_account:previousAccount||'',choice_reply:!!answering,
      detached:!!answering&&answering.time!==r.previousTime,
      files:attachments.map((data,i)=>({name:originals[i].name,data}))};
-   const prior=history.find(t=>t.time===r.previousTime&&t.time>r.since);
+   // A failed preflight has no bubble on Muse. Walk only explicit links,
+   // never skip an uncertain delivery, another owner or a context reset.
+   const byTime=new Map(history.map(t=>[t.time,t]));
+   let prior=byTime.get(r.previousTime);
+   while(prior&&prior.time>r.since&&prior.previousTime<prior.time&&
+         prior.error&&!prior.thread&&!prior.receipt&&!hasReply(prior)&&
+         (!prior.account||prior.account===previousAccount)&&
+         (prior.notSent===true||prior.error==='内部错误: 未能核对原 Muse 会话，消息未发送。请检查原对话后重试。')){
+     prior=byTime.get(prior.previousTime)
+   }
+   if(prior&&prior.time<=r.since)prior=null;
    if(!body.detached&&prior?.thread?.account&&prior.account===prior.thread.account&&prior.account===previousAccount){
      body.previous_thread=prior.thread.id;
      const last=prior.followups?.findLast(f=>f.account===prior.account&&['sent','posted'].includes(f.state));
      const prompt=last?last.text:prior.instruction??prior.prompt;
-     body.previous_send=Array.from(prompt.replace(/\s+/g,'')).slice(0,512).join('')
+     body.previous_send=(prompt||'').replace(/\s+/g,'');
+     if(prior.thread.proof){
+       body.previous_proof=prior.thread.proof;
+       delete body.previous_send
+     }
    }
    const res=await request('/studio-chat/turn',{method:'POST',signal,body:JSON.stringify(body)});
    if(!res.ok){

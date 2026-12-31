@@ -24,6 +24,8 @@ def run(p):
             f = ROOT/'public'/(path.split('/')[-1] or 'index.html')
             if f.is_file():
                 return route.fulfill(path=str(f))
+        if path=='/studio-chat/capabilities':
+            return route.fulfill(json=dict(native_turn=True,original_files=True,quota_handoff=True))
         if path=='/v1/media/late.mp4':
             return route.fulfill(content_type='video/mp4',body=clip)
         if path.endswith('/stop'):
@@ -178,6 +180,40 @@ def run(p):
     expect(p.locator('.mc-row video')).to_have_count(1)
     assert len(sends)==7 and not errors, (len(sends),errors)
     print('PASS sidebar stop, same-thread continue, late video, no double send')
+    late.clear()
+    # Preserve a real SSE binding across reload, then re-edit a historical
+    # preflight failure that predates the explicit notSent bit.
+    send('甲'*600+'乙')
+    info(account='second',thread='transferred',proof='a'*64)
+    emit(content='请补图')
+    done()
+    failed=p.evaluate("""async()=>{
+      const db=await new Promise(ok=>{const q=indexedDB.open('mv-main-conversation');q.onsuccess=()=>ok(q.result)});
+      const tx=db.transaction('turns','readwrite'),store=tx.objectStore('turns');
+      const q=store.openCursor(null,'prev');
+      const prev=await new Promise(ok=>q.onsuccess=()=>ok(q.result.value));
+      const time=prev.time+1;
+      const attachments=['a','b','c'].map(s=>({kind:'image',name:s+'.png',file:new File([s],s+'.png',{type:'image/png'})}));
+      store.add({time,previousTime:prev.time,since:prev.since,account:prev.account,attachments,
+        kind:'chat',prompt:'',instruction:'',params:{},events:[],
+        error:'内部错误: 未能核对原 Muse 会话，消息未发送。请检查原对话后重试。'});
+      await new Promise(ok=>tx.oncomplete=ok);db.close();return time
+    }""")
+    reload()
+    p.locator(f'#turn-{failed}-0').get_by_text('重新编辑').click()
+    p.locator('.mc [data-act=send]').click()
+    p.wait_for_function('!!window.posted')
+    body=p.evaluate('window.posted')
+    assert body['previous_account']=='second' and body['previous_thread']=='transferred'
+    assert body['previous_proof']=='a'*64 and 'previous_send' not in body
+    assert body['messages']==[dict(role='user',content='')]
+    assert [f['name'] for f in body['files']]==['a.png','b.png','c.png']
+    assert [f['data'].split(',')[-1] for f in body['files']]==['YQ==','Yg==','Yw==']
+    info(account='second',thread='transferred')
+    emit(content='收到')
+    done()
+    assert not errors, errors
+    print('PASS historical preflight retry, long prompt, thread proof, 3 ordered files without caption')
     print('PASS live follow-up positions, native reconciliation, duplicate text, recovery, revision and owner switch')
 
 
