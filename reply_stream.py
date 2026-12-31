@@ -934,6 +934,10 @@ class LateReceipt(BaseModel):
     delivery_id: str = Field(pattern=r'^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$')
 
 
+class RecoveryRequest(LateReceipt):
+    thread: str = Field(default='',pattern=r'^[a-zA-Z0-9_-]{0,160}$')
+
+
 def receipt_path(media, request):
     # Never use a filename or account string supplied by a client as a path.
     key=hashlib.sha256(json.dumps([request.account,request.delivery_id]).encode()).hexdigest()
@@ -941,7 +945,7 @@ def receipt_path(media, request):
 
 
 def remember_delivery(media,request,videos,thread='',**fields):
-    # Only file references are needed for normal interrupted deliveries.
+    # Only local file references and verified assistant results belong here.
     # Do not persist user prompts, page credentials or remote media URLs.
     path=receipt_path(media,request)
     path.parent.mkdir(exist_ok=True)
@@ -983,6 +987,8 @@ class Inbox:
         self.keys=[turn.key,*turn.posted]
         self.snapshot=snapshot
         self.delivery=None
+        self.detached=False
+        self.files=[]
         self.thread=(snapshot or {}).get('thread') or getattr(turn,'thread_id','')
         self.posted_ids=list(getattr(turn.channel,'posted_keys',{}))
         self.pending={mid:index for index,mid in enumerate(self.posted_ids,1)
@@ -1004,6 +1010,22 @@ class Inbox:
             self.active=time.monotonic()
             return dict(account=self.account,revision=self.revision,closed=self.closed.is_set(),
                         changes={k:v for k,v in self.update.items() if self.changed_at[k]>request.revision})
+
+    def checkpoint(self):
+        # Persist only the assistant-facing fields, never raw DOM/video URLs.
+        if not self.delivery or not self.thread:return
+        snap=self.snapshot or {}
+        fields={}
+        if snap.get('texts') and self.layout:
+            fields.update(bubbles=snap['texts'],layout=self.layout)
+        if snap.get('proof'):fields['proof']=snap['proof']
+        task=self.turn.monitor.last
+        if task.get('task_state') and task.get('title'):
+            fields['task']={k:task[k] for k in ('title','task_state','description','steps') if k in task}
+        try:
+            remember_delivery(self.turn.engine.cfg.media_dir,self.delivery,self.files,self.thread,**fields)
+        except OSError:
+            pass  # A full disk must not interrupt the live reader.
 
     def sample(self):
         turn=self.turn
@@ -1032,6 +1054,8 @@ class Inbox:
             change['moods']=message_moods(snapshot,self.posted_ids)
         if snapshot['texts'] and snapshot['texts']!=previous.get('texts'):
             change['bubbles']=snapshot['texts']
+            if snapshot.get('proof'):
+                change.update(thread=self.thread,proof=snapshot['proof'])
         if snapshot.get('images') and snapshot['images']!=previous.get('images'):
             images=turn.monitor.media.from_reply(turn.engine,self.keys)
             if images:change['assets']=images
@@ -1042,11 +1066,7 @@ class Inbox:
             else:snapshot['widgets']=previous.get('widgets')
         for video in self.videos.collect(turn,chat_cards(turn),self.closed.is_set):
             change.setdefault('videos',list(self.update.get('videos',[]))).append(video)
-        if self.delivery and change.get('videos'):
-            try:
-                remember_delivery(turn.engine.cfg.media_dir,self.delivery,change['videos'],self.thread)
-            except OSError:
-                pass  # The live receiver still gets the file when disk caching fails.
+            self.files.append(video)
         layout=self.videos.layout(snapshot,self.posted_ids)
         if layout is not None and (layout!=self.layout or 'bubbles' in change):
             change['layout']=layout
@@ -1066,6 +1086,8 @@ class Inbox:
             finally:
                 turn.monitor.finish(False)
         self.snapshot=snapshot
+        if change and self.delivery and (self.files or self.detached):
+            self.checkpoint()
         if change:
             with self.lock:
                 self.update={**self.update,**change}
@@ -1077,12 +1099,14 @@ class Inbox:
         while not self.closed.wait(interval):
             # This is a client liveness lease, not a generation deadline.
             # A connected workbench renews it even with no new messages.
-            if time.monotonic()-self.active>240:break
+            idle=time.monotonic()-self.active>240
+            # A lost tab does not cancel an observed in-progress task.
+            if idle and not (self.delivery and self.turn.monitor.last.get('task_state') in ('进行中','In progress')):break
             acc=api.store.get_account(self.account)
             if not acc or not acc.get('enabled',True) or api.engine.current_acc_id!=self.account:break
             try:
                 self.sample()
-                interval=1.5
+                interval=6 if idle else 1.5
             except Exception:
                 # A temporary page read failure must not end a live subscription.
                 interval=min(15,interval*2)
@@ -1102,7 +1126,15 @@ def native_events(turn,prompt,stop):
     turn.channel.native_live=True
     while not stop.wait(.12):
         if turn.channel.cancelled is True:return
-        turn._poll_chat()
+        try:
+            turn._poll_chat()
+        except TimeoutError:
+            # This send is already on the page. Retry observation only.
+            if not turn.thread_id:raise
+            yield Activity(turn.engine,'正在重新读取 Muse 原会话',waiting=True)
+            stop.wait(1)
+            steady=None
+            continue
         now=time.monotonic()
         current=(turn.observed,turn.snapshot)
         if current==turn.base:
@@ -1251,11 +1283,16 @@ def chat_scheduler(api, inboxes=None):
                         yield Activity(api.engine,'正在准备工作区',waiting=True,account=aid)
                         left=60
                         deadline=time.monotonic()+left
+                    files=[]
                     for piece in api.engine.chat_stream(acc['cookies'],relay.prompt(aid),acc.get('cookies_exp'),
                             left,account_id=aid,stop_event=stop,reference_images=images):
                         if stop.is_set():
-                            return
+                            if not getattr(prompt,'listen',False):return
+                            if isinstance(piece,Activity) and piece.info.get('video'):
+                                files.append(piece.info['video'])
+                            continue
                         if isinstance(piece,Activity) and piece.info.get('video'):
+                            files.append(piece.info['video'])
                             # A validated video on this exact page is fresher
                             # evidence than the account's estimated reset date.
                             relay.delivered=True
@@ -1267,12 +1304,16 @@ def chat_scheduler(api, inboxes=None):
                         elif isinstance(piece,Widgets):
                             relay.delivered=True
                         yield piece
-                    if stop.is_set():
-                        return
-                    api.store.mark(aid,True,'')
-                    api._sync_cookies(aid)
-                    if relay.inbox and inboxes is not None and not stop.is_set():
+                    if not stop.is_set():
+                        api.store.mark(aid,True,'')
+                        api._sync_cookies(aid)
+                    if relay.inbox and inboxes is not None:
                         listener=relay.inbox
+                        delivery_id=getattr(prompt,'delivery_id','')
+                        if delivery_id and listener.account==aid and listener.thread:
+                            listener.delivery=LateReceipt(account=aid,delivery_id=delivery_id)
+                            listener.files=files
+                            if files or stop.is_set() and listener.snapshot:listener.checkpoint()
                         with inbox_lock:
                             for other in inboxes.values():
                                 # A different thread can still deliver a late file.
@@ -1281,7 +1322,7 @@ def chat_scheduler(api, inboxes=None):
                                     other.closed.set()
                             inboxes[listener.token]=listener
                         passive.append(listener)
-                        yield Activity(api.engine,closed=True,inbox=listener.token)
+                        if not stop.is_set():yield Activity(api.engine,closed=True,inbox=listener.token)
                     return
                 except api.MuseQuotaExhaustedError as exc:
                     if stop.is_set() or relay.delivered:
@@ -1436,6 +1477,11 @@ class Turn:
 
     def __getattr__(self, key):
         return getattr(self.engine, key)
+
+    def detach_reader(self):
+        if self.thread_id and getattr(self.relay.original,'delivery_id',''):
+            self.relay.inbox=Inbox(self,None,self.videos)
+            self.relay.inbox.detached=True
 
     def _send(self, prompt):
         if self.relay:
@@ -1653,8 +1699,17 @@ def install(api):
     media={}
 
     @api.app.post('/studio-chat/recovered',include_in_schema=False)
-    def recovered(body:LateReceipt,_=Depends(api.auth)):
-        return read_delivery(api.CFG.media_dir,body)
+    def recovered(body:RecoveryRequest,_=Depends(api.auth)):
+        saved=read_delivery(api.CFG.media_dir,body)
+        if body.thread and saved.get('thread')!=body.thread:saved={}
+        # The client can miss the final SSE carrying the subscription token.
+        # Require all three stable identifiers to rejoin a live reader.
+        if body.thread:
+            for listener in list(inboxes.values()):
+                if (listener.delivery and listener.account==body.account and listener.thread==body.thread
+                        and listener.delivery.delivery_id==body.delivery_id and not listener.closed.is_set()):
+                    return dict(saved,thread=body.thread,inbox=listener.token)
+        return saved
 
     @api.app.post('/studio-chat/inbox',include_in_schema=False)
     def read_inbox(body:InboxRequest,_=Depends(api.auth)):
@@ -1864,6 +1919,9 @@ def install(api):
             # Losing an SSE connection is not a request to cancel Muse's work.
             if not stop_clicked:turn.monitor.finish(bool(turn.channel and turn.channel.cancelled))
         if not started or (stop_event and stop_event.is_set()):
+            # Losing the reader after a confirmed send only changes how we
+            # receive the answer. Never click Stop or send the prompt again.
+            if native:turn.detach_reader()
             return
         limited=bool(turn.relay and (held or quota_notice(turn.out)))
         if not limited or native:
@@ -1922,7 +1980,9 @@ def install(api):
                 yield Activity(self,'视频未取回',closed=True,missing_video=True)
         elif not native and turn.expect_video and not any(w['kind']=='choices' for w in items) and not stopped():
             yield Activity(self,'未收到视频文件',closed=True,missing_video=True)
-        if native and not stopped():
+        if native and stopped():
+            turn.detach_reader()
+        elif native:
             turn.relay.inbox=Inbox(turn,snapshot,turn.videos)
             if items:yield Widgets(items)
         elif items:

@@ -477,6 +477,8 @@ with tempfile.TemporaryDirectory() as tmp:
           <p>错误码 <code>integrity_check_failed</code></p><p>The video could not be made.</p>
           <p>状态码 500，media_type 为 video，ok: false</p></article></div></div>""")
         r=sample('用新图重新生成视频')
+        page.locator('header').evaluate("h=>h.innerText='已屏蔽'")
+        assert sample('用新图重新生成视频')['task_state']=='已屏蔽'
         assert r['task_state']=='已完成' and 'integrity_check_failed' in r['detail']['body'] and '500' in r['detail']['body'],r
         browser.close()
     # Run the native stream generator against a missing receipt and a later,
@@ -572,14 +574,18 @@ with tempfile.TemporaryDirectory() as tmp:
     waiting.posted=[]
     waiting.moods=[]
     waiting.channel.posted_keys={}
+    waiting.thread_id='confirmed'
     def poll_mood():
+        if waiting._poll_chat.call_count==3:raise TimeoutError('temporary DOM read timeout')
         waiting.latest={}
         if clock[0]>60:
             waiting.snapshot=waiting.out='晚到的正文'
     waiting._poll_chat.side_effect=poll_mood
     with patch('time.monotonic',lambda:clock[0]),patch.object(rs,'chat_cards',return_value=[]), \
          patch.object(rs,'reply_snapshot',return_value={'moods':['🎉'],'texts':[]}):
-        badges=[e.info['moods'] for e in rs.native_events(waiting,'开始',Stop()) if isinstance(e,rs.Activity)]
+        updates=[e.info for e in rs.native_events(waiting,'开始',Stop()) if isinstance(e,rs.Activity)]
+        assert sum(bool(item.get('waiting')) for item in updates)==1
+        badges=[item['moods'] for item in updates if 'moods' in item]
     assert badges==[[dict(id='',text='🎉')]] and waiting.out=='晚到的正文'
     waiting._send.assert_called_once_with('开始')
 
@@ -664,7 +670,7 @@ with tempfile.TemporaryDirectory() as tmp:
             else:raise AssertionError('unverified thread accepted')
     check_thread_binding()
 
-    def stop_and_receive():
+    def stop_and_receive(disconnect=False):
         from uuid import uuid4
         cancel=next(r.endpoint for r in api.app.routes if getattr(r,'path','')=='/studio-chat/{key}/stop')
         clock[0]=0
@@ -697,9 +703,14 @@ with tempfile.TemporaryDirectory() as tmp:
                     channel=data.get('channel',channel)
                     if data.get('bubbles'):
                         assert data['bubbles']==snap['texts'] and channel
-                        assert cancel(channel)==dict(requested=True,listening=True)
-                finish.assert_called_once_with(True)
-                assert sent==['原请求'] and packets[-1]['stopped'] and not stop.is_set()
+                        if disconnect:stop.set()
+                        else:assert cancel(channel)==dict(requested=True,listening=True)
+                finish.assert_called_once_with(not disconnect)
+                assert sent==['原请求'] and stop.is_set()==disconnect
+                if disconnect:
+                    assert not packets[-1].get('stopped') and relay.inbox.detached
+                    relay.inbox.delivery=rs.LateReceipt(account='demo',delivery_id=prompt.delivery_id)
+                else:assert packets[-1]['stopped']
                 assert any(d.get('thread')=='original' for d in packets)
                 assert relay.inbox and relay.inbox.thread=='original'
                 assert not cancel(channel)['requested']
@@ -720,12 +731,18 @@ with tempfile.TemporaryDirectory() as tmp:
                 assert relay.inbox.update['videos']==[video]
                 key=relay.inbox.delivery
                 assert rs.read_delivery(path,key)['videos']==[video]
+                assert rs.read_delivery(path,key)['bubbles']==snap['texts']
+                get=next(r.endpoint for r in api.app.routes if getattr(r,'path','')=='/studio-chat/recovered')
+                req=rs.RecoveryRequest(**key.model_dump(),thread='original')
+                assert get(req)['videos']==[video]
+                assert not get(req.model_copy(update={'thread':'different'}))
                 assert not rs.read_delivery(path,key.model_copy(update={'account':'another'}))
                 (path/name).write_bytes(b'')
                 assert not rs.read_delivery(path,key)
         finally:
             rs._chat_relay.reset(token)
     stop_and_receive()
+    stop_and_receive(disconnect=True)
     print('Stopped worker retained exact thread, live bubbles and late video, no replay or cross-account delivery')
 
     # One poster can still be loading when a second, playable card arrives.

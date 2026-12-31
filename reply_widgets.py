@@ -350,11 +350,11 @@ STATUS = r"""((prompt,started,open,title,seen,canOpen)=>{
  if(open){
    if(!dialog)return {...out,_closed:true};
    const compact=s=>s.replace(/\s+/g,'');
-   const taskHeading=dialog.querySelector('h1,[data-testid="task-title"]')||[...dialog.querySelectorAll('h2')].find(h=>/^(进行中|已完成|未完成|In progress|Completed|Failed)\s/i.test(h.innerText));
+   const taskHeading=dialog.querySelector('h1,[data-testid="task-title"]')||[...dialog.querySelectorAll('h2')].find(h=>/^(进行中|已完成|未完成|已屏蔽|Blocked|In progress|Completed|Failed)\s/i.test(h.innerText));
    if(!title||!compact(taskHeading?.innerText||dialog.innerText).includes(compact(title)))return out;
    const buttons=[...dialog.querySelectorAll('button.items-start')].filter(b=>b.innerText.trim()&&b.getClientRects().length);
    if(!buttons.length)return out;
-   const state=dialog.innerText.split('\n').slice(0,1).map(s=>s.trim()).find(s=>/^(已完成|未完成|进行中|已取消|失败|Completed|Failed|In progress|Cancelled)$/i.test(s));
+   const state=dialog.innerText.split('\n').slice(0,1).map(s=>s.trim()).find(s=>/^(已完成|未完成|进行中|已取消|失败|已屏蔽|Blocked|Completed|Failed|In progress|Cancelled)$/i.test(s));
    if(state)out.task_state=state;
    const steps=[],rows=[];
    const first=buttons[0],rect=first.getBoundingClientRect();

@@ -1465,6 +1465,13 @@
  function hasReply(r){
    return !!(r.answer||r.output||r.nativeAssets?.some(a=>a.kind==='image'&&!a.poster)||r.widgets?.some(w=>w.kind!=='format'))
  }
+ function interrupted(r){
+   return r?.kind==='chat'&&!r.job&&!!(r.streamLost||r.error==='上次回复已中断，请核对任务记录后再试。')
+ }
+ function clearInterruption(r){
+   delete r.streamLost;delete r.error;delete r.localNotice;delete r.inboxStatus;
+   delete r.liveLabel;delete r.work
+ }
  function listen(r,token,revision=0){
    if(typeof token!=='string'||!/^[\w-]{24,64}$/.test(token)||!r.account)return;
    stopInbox(r.time);
@@ -1479,7 +1486,13 @@
        if(activeTurn===r||!loaded){continuePolling();return}
        if(data.closed||data.account!==r.account||!rows.includes(r)){
          stopInbox(r.time);
-         if(r.inboxStatus==='waiting'&&rows.includes(r)){
+         if(rows.includes(r)&&r.thread&&/^(进行中|In progress)$/i.test(r.nativeState)){
+           r.streamLost=true;
+           r.localNotice='接收已断开，任务状态待核对。';
+           document.getElementById('turn-'+r.time+'-0')?.replaceWith(render(r));
+           redraw();await save(r);
+           recoverDeliveries([r])
+         }else if(r.inboxStatus==='waiting'&&rows.includes(r)){
            r.inboxStatus='closed';
            document.getElementById('turn-'+r.time+'-0')?.replaceWith(render(r));
            redraw();await save(r)
@@ -1488,7 +1501,13 @@
        }
        if(data.revision>watch.revision){
          const change=data.changes;
-         if(change.thread)bindThread(r,data.account,change.thread);
+         if(r.thread?.id&&change.thread&&r.thread.id!==change.thread){
+           stopInbox(r.time);
+           return
+         }
+         if(change.thread)bindThread(r,data.account,change.thread,change.proof);
+         const rejoined=interrupted(r)&&!!(change.bubbles?.length||change.videos?.length||change.task);
+         if(rejoined)clearInterruption(r);
          const unconfirmed=deliveryEnded(r);
          if(Array.isArray(change.bubbles)&&change.bubbles.length&&change.bubbles.every(b=>typeof b==='string')){
            r.bubbles=change.bubbles;r.answer=r.bubbles.join('\n\n')
@@ -1507,7 +1526,7 @@
          if(change.task)applyTask(r,change.task);
          if(change.acks)applyAcks(r,change);
          applyMoods(r,change.moods);
-         if(!change.layout&&!change.bubbles&&!change.assets&&!change.videos&&!change.video&&!change.widgets&&!(change.acks&&replyPlan(r).inline.size)){
+         if(!rejoined&&!change.layout&&!change.bubbles&&!change.assets&&!change.videos&&!change.video&&!change.widgets&&!(change.acks&&replyPlan(r).inline.size)){
            watch.revision=data.revision;
            redraw();await save(r);rememberInboxes();
            continuePolling();return
@@ -1881,17 +1900,19 @@
    const native=t?.mv_activity;
    const prompt=String(native?.title||r?.nativeTitle||r?.prompt||r?.attachments?.[0]?.name||t?.prompt||t?.kind||'对话');
    // A lost local poll is recoverable. Only the server can declare this job failed.
-   const paused=!!(r?.job&&r.error)||r?.inboxStatus==='closed';
+   const lost=interrupted(r)||r?.inboxStatus==='closed';
+   const paused=!!(r?.job&&r.error)||lost;
    const official=native?.task_state||r?.nativeState;
    const officialDone=/^(已完成|Completed)$/i.test(official);
    const officialRunning=/^(进行中|In progress)$/i.test(official);
+   const blocked=/^(已屏蔽|Blocked)$/i.test(official);
    const officialFailure=/^(未完成|已取消|失败|Failed|Cancelled)$/i.test(official);
    const failed=officialFailure||(!officialRunning&&!officialDone&&!!((r?.error&&!paused)||r?.undelivered||t?.error||['failed','cancelled'].includes(mvTaskState(t?.status))));
-   const done=!failed&&!officialRunning&&!!(officialDone||r?.receivedAt||r?.answer||
-     (r?.output&&r!==activeTurn)||mvTaskState(t?.status)==='completed');
+   const done=!blocked&&!failed&&!officialRunning&&!!(officialDone||!lost&&(r?.receivedAt||r?.answer||
+     (r?.output&&r!==activeTurn)||mvTaskState(t?.status)==='completed'));
    const needsChoice=r?.liveQuestion&&!r.followups?.some(f=>f.question===r.liveQuestion.id);
    const textReply=r?.kind==='chat'&&r.answer&&!r.output&&!r.nativeAssets?.length&&!r.widgets?.length;
-   const state=officialDone||officialFailure||officialRunning?official:r?.stopped?'已请求中止':failed?'未完成':done?(textReply?'已回复':'已完成'):paused?'查询暂停':needsChoice?'等待选择':t?.status==='queued'?'排队中':'进行中';
+   const state=officialDone||officialFailure||blocked?official:lost?'接收已断开':officialRunning?official:r?.stopped?'已请求中止':failed?'未完成':done?(textReply?'已回复':'已完成'):paused?'查询暂停':needsChoice?'等待选择':t?.status==='queued'?'排队中':'进行中';
    const byStep=new Map();
    const eventFrom=(source,label,index)=>{
      if(!byStep.has(source)){
@@ -1940,7 +1961,7 @@
    if(!original?.length)events.sort((a,b)=>a.at-b.at);
    const last=r?.receivedAt||t?.updated_at*1000||events.at(-1).at;
    const description=String((r?.recovered?'已在本机补拼完整视频':'')||native?.description||r?.nativeSummary||native?.reply||r?.mediaReply||r?.answer||t?.error||(paused&&done?'服务端已完成，可取回结果':r?.error)||r?.partial||(r&&summary(r))||(done?(labels[t?.kind]||'')+'任务已完成':failed?'任务未能完成':t?mvStage(t)[0]:events.at(-1).label));
-   if(done||failed){
+   if(done||failed||blocked){
      const terminal=events.find(e=>!e.history&&!e.section&&(e.label===state||done&&/^(Completed|Done)$/i.test(e.label)));
      if(!terminal){
        const group=events.findIndex(e=>!e.history&&/^(?:子智能体|Subagent)\s*\d+$/i.test(e.label));
@@ -1948,7 +1969,7 @@
      }else events[events.indexOf(terminal)]={...terminal,terminal:true}
    }
    else if(!original?.length&&t&&events.at(-1).label!==mvStage(t)[0])events.push({label:mvStage(t)[0],body:mvStage(t)[2],at:last,account});
-   return {r,t,id,time,prompt,state,account,events,description,done,failed,paused}
+   return {r,t,id,time,prompt,state,account,events,description,done,failed,paused,blocked}
  }
  // Remote snapshots are immutable until the next poll. Reuse their timelines
  // on progress ticks, never cache mutable conversation rows or stale aliases.
@@ -2342,7 +2363,7 @@
      if(ev.routeAttempt!=null)b.classList.add('mc-owner-step');
      const picked=compact?chosenStep===keys[i]:index===i;
      b.ariaPressed=String(picked);b.title=clock(ev.at)+' · '+ev.label;
-     const live=i===current&&!done&&!failed&&!paused&&nativeEnd<0;
+     const live=i===current&&!item.blocked&&!done&&!failed&&!paused&&nativeEnd<0;
      const icon=failed&&i===lastStep||/失败|failed/i.test(ev.label)?'failed':live?'pending':
        /搜索|查阅|search/i.test(ev.label)?'research':/编辑|^(生成|创建).*视频素材|^生成.*视频|写入|edited|^generate.*video/i.test(ev.label)?'note':ev.label==='已开始'?'start':'completed';
      const marker=node('span','mc-marker '+icon);
@@ -2357,7 +2378,7 @@
      }
      b.prepend(marker,text);steps.append(b)
    });
-   const summaryStep=index===lastStep&&(done||failed);
+   const summaryStep=index===lastStep&&(done||failed||item.blocked);
    const body=String(ev.body||(summaryStep||index===current?description:''));
    const assets=taskResults(item,ev,summaryStep);
    const title=summaryStep?'摘要':stepTitle(ev.heading||ev.label);
@@ -2388,6 +2409,10 @@
    }
    content.append(node('small','mc-owner',metadata));
    if(paused)content.append(button(done?'取回结果':'继续查询',()=>{
+     if(!r.job){
+       detail.close();
+       return recoverDeliveries([r],true)
+     }
      if(busy){detail.close();return warn('当前任务结束后可继续查询。')}
      const row=document.getElementById('turn-'+r.time+'-0');
      if(!row)return;
@@ -2457,7 +2482,7 @@
      // A completed Muse step and an open reply can coexist. Keep the native
      // state in the details and show the live stream in the activity rail.
      const receiving=item.r===activeTurn&&activeTurn?.kind==='chat';
-     const icon=receiving?'active':item.failed?'failed':!item.done?'active':research?'research':'completed';
+     const icon=receiving?'active':item.failed||item.blocked?'failed':item.paused?'note':!item.done?'active':research?'research':'completed';
      const stop=!!((controller||liveKey)&&item.r&&item.r===activeTurn&&(receiving||!item.done&&!item.failed));
      return [desc,icon,stop,stop&&ending,item.id,item.time,item.prompt,item.state,item.account]
    });
@@ -3622,6 +3647,7 @@
    }catch(e){
      const reason=r.stopped?'已请求中止，仍会接收原对话的新消息。':e.name==='AbortError'?'已停止接收回复':e.name==='TimeoutError'?'等待超时，请核对任务记录。':e.message==='Failed to fetch'?'网络连接已中断，请核对任务记录后重试。':e.message;
      if(r.partial){r.answer=r.partial;r.replyFormat=3;r.localNotice=reason}
+     if(r.thread&&!r.stopped&&!r.job&&(e.message==='Failed to fetch'||e.name==='TypeError'||reason.startsWith('回复连接已中断')))r.streamLost=true;
      r.error=reason;delete r.partial
    }
    finally{
@@ -3642,6 +3668,7 @@
      const follow=pinned;
      if(deliveryEnded(r))holder.remove();else replaceReply(holder,r);
      if(!r.error)announceResult(r);
+     else if(interrupted(r))recoverDeliveries([r]);
      if(follow)bottom()
      redraw();
      if(next){
@@ -3970,32 +3997,55 @@
  }
  // An interrupted tab may have missed the final inbox event. Only an
  // exact local delivery receipt can restore it. Never replay the prompt.
- async function recoverDeliveries(){
-   for(const r of rows){
-     if(r.kind!=='chat'||!r.account||r.output||!r.error||
-        (!r.stopped&&r.error!=='已停止接收回复'))continue;
+ const recoveryTimers=new Map();
+ async function recoverDeliveries(targets=rows,manual=false,attempt=0){
+   let found=false;
+   for(const r of targets){
+     const lost=interrupted(r)||r.inboxStatus==='closed';
+     if(r.kind!=='chat'||!r.account||r.job||activeTurn===r||
+        !(lost&&r.thread?.account===r.account||!r.output&&(r.stopped||r.error==='已停止接收回复')))continue;
      const id=r.deliveryId||r.followups?.at(-1)?.id;
      if(!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(id))continue;
+     clearTimeout(recoveryTimers.get(r));recoveryTimers.delete(r);
      try{
        const data=await api('/studio-chat/recovered',{method:'POST',
-         body:JSON.stringify({account:r.account,delivery_id:id}),signal:AbortSignal.timeout(4000)});
-       if(!data.videos?.length||!rows.includes(r)||r.output||activeTurn===r||
-          (r.thread?.id&&data.thread!==r.thread.id))continue;
+         body:JSON.stringify({account:r.account,delivery_id:id,thread:r.thread?.id||''}),signal:AbortSignal.timeout(4000)});
+       if(!rows.includes(r)||activeTurn===r||(r.thread?.id&&data.thread!==r.thread.id))continue;
+       if(data.inbox&&inboxes.get(r.time)?.token!==data.inbox){
+         listen(r,data.inbox);
+         found=true
+       }
+       if(!data.videos?.length&&!(lost&&data.bubbles?.length))continue;
        if(data.bubbles){
          if(!Array.isArray(data.bubbles)||!data.bubbles.every(t=>typeof t==='string')||
             !data.bubbles.join('\n\n').startsWith(r.answer||'')||data.layout?.styles?.length!==data.bubbles.length)continue;
          r.bubbles=data.bubbles;r.layout=data.layout;r.replyFormat=3;
          r.answer=data.bubbles.join('\n\n');rememberOrder(r)
        }
-       for(const video of data.videos)receivedVideo(r,video);
-       bindThread(r,r.account,data.thread);
-       delete r.error;delete r.stopped;delete r.localNotice;
+       for(const video of data.videos||[])receivedVideo(r,video);
+       if(data.task?.title&&(!r.nativeTitle||data.task.title===r.nativeTitle))applyTask(r,data.task);
+       bindThread(r,r.account,data.thread,data.proof);
+       clearInterruption(r);delete r.stopped;
+       if(!data.inbox&&/^(进行中|In progress)$/i.test(r.nativeState)){
+         r.streamLost=true;r.localNotice='已取回内容，任务状态待核对。'
+       }
+       found=true;
        const row=document.getElementById('turn-'+r.time+'-0');
        drawFollowups(r);
        if(row)replaceReply(row,r);
        redraw();await save(r)
-     }catch{/* Leave the original record intact if the old server lacks recovery. */}
+     }catch{/* Keep the local record when the server is temporarily unavailable. */}
+     finally{
+       // A new tab can load before the old stream has released its worker.
+       if(interrupted(r)&&r===rows.at(-1)&&!inboxes.has(r.time)&&!recoveryTimers.has(r)&&!r.output){
+         recoveryTimers.set(r,setTimeout(()=>{
+           recoveryTimers.delete(r);
+           if(r===rows.at(-1)&&interrupted(r)&&!inboxes.has(r.time))recoverDeliveries([r],false,attempt+1)
+         },Math.min(60000,1500*2**Math.min(attempt,6))))
+       }
+     }
    }
+   if(manual&&!found)warn('暂未找到这条消息的新回执，请核对 Muse 原会话。工作台没有重发。')
  }
  async function init(){
    try{

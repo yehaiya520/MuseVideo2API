@@ -1,17 +1,34 @@
 """Browser recovery tests. Never connect to Muse or submit paid jobs."""
 from pathlib import Path
 import sys
+import tempfile
+from continuation_test import synth
 from urllib.parse import urlsplit
 from playwright.sync_api import sync_playwright
 
 
 def run(root):
-    failures, posts = [], []
+    failures, posts, checks = [], [], []
+    with tempfile.TemporaryDirectory() as tmp:
+        video=synth(Path(tmp)/'clip.mp4',size='160x160',seconds=1).read_bytes()
     def serve(r):
         path=urlsplit(r.request.url).path
         if path.startswith('/studio/'):
             f=root/'public'/(path.split('/')[-1] or 'index.html')
             if f.is_file():return r.fulfill(path=str(f))
+        if path=='/v1/media/clip.mp4':return r.fulfill(content_type='video/mp4',body=video)
+        if path=='/studio-chat/recovered':
+            body=r.request.post_data_json
+            assert body['account']=='demo' and body['thread']=='original'
+            checks.append(body)
+            if len(checks)==1:return r.fulfill(json=dict(thread='wrong',inbox='z'*32))
+            return r.fulfill(json=dict(thread='original',inbox='a'*32))
+        if path=='/studio-chat/inbox':
+            assert r.request.post_data_json['token']=='a'*32
+            return r.fulfill(json=dict(account='demo',revision=1,changes=dict(
+                bubbles=['处理中','成片已附上','附注'],layout=dict(styles=[[],[],[]],order=[['text',0],['text',1],['video',0],['text',2]]),
+                videos=[dict(filename='clip.mp4',url='/v1/media/clip.mp4',bytes=len(video))],
+                task=dict(title='制作片段',task_state='已屏蔽',steps=['已开始','核对片段']))))
         if r.request.method=='POST':
             posts.append(path)
             return r.fulfill(json=dict(id='job-1'))
@@ -50,6 +67,25 @@ def run(root):
             assert '最终修订，保留这一句。' in message and '草案' not in message and '中断' in message,message
             assert p.input_value('.mc textarea')=='等本轮结束再发'
             assert not posts
+        p.evaluate("""async()=>{
+          const db=await new Promise(ok=>{const q=indexedDB.open('mv-main-conversation');q.onsuccess=()=>ok(q.result)});
+          const tx=db.transaction('turns','readwrite');
+          tx.objectStore('turns').add({time:Date.now()+100,since:0,kind:'chat',account:'demo',thread:{account:'demo',id:'original'},
+            deliveryId:crypto.randomUUID(),prompt:'制作片段',instruction:'制作片段',params:{},attachments:[],events:[],
+            nativeTitle:'制作片段',nativeState:'进行中',partial:'处理中'});
+          await new Promise(ok=>tx.oncomplete=ok);db.close()
+        }""")
+        p.reload()
+        p.locator('.mc-task[data-state="接收已断开"]').filter(has_text='制作片段').wait_for(state='attached')
+        p.locator('.mc-row:last-child video').wait_for(state='attached',timeout=8500)
+        for _ in range(2):
+            p.locator('.mc-task[data-state="已屏蔽"]').wait_for(state='attached')
+            row=p.locator('.mc-row:last-child')
+            assert row.locator('.mc-text').all_inner_texts()==['处理中','成片已附上','附注']
+            assert row.locator('video').count()==1 and '中断' not in row.inner_text(),(_,row.locator('video').count(),row.inner_text(),failures)
+            assert len(checks)==2 and not posts and not failures,(len(checks),posts,failures)
+            p.reload()
+            p.wait_for_selector('.mc [data-act=send]:enabled')
         # Fail storage after the server accepted a task. Tracking must continue.
         p.click('[data-t=studio]')
         p.evaluate("""()=>{

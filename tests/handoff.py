@@ -409,6 +409,43 @@ with tempfile.TemporaryDirectory() as temp:
     assert len(visits_native)==before+2  # owner cooling, no blind upload elsewhere
     print('Busy file-only owner restored once, quota and cooldown never leak originals')
     print('Native affinity, immediate vs detached choice, original-only input, busy and quota fallback passed')
+    # A lost SSE must transfer a verified page to the passive reader and
+    # release the scarce resources. No second engine attempt is allowed.
+    reset(2)
+    from uuid import uuid4
+    prompt=rs.ContextPrompt('原话')
+    prompt.listen=True
+    prompt.delivery_id=str(uuid4())
+    ready=threading.Event()
+    finished=threading.Event()
+    def detached(_,p,*args,**kw):
+        relay=rs._chat_relay.get()
+        aid=kw['account_id']
+        yield rs.Activity(api.engine,thread='confirmed')
+        assert kw['stop_event'].wait(3)
+        listener=Mock(account=aid,thread='confirmed',token='demo',snapshot=None)
+        listener.closed=threading.Event()
+        def observe(api):
+            assert not pool.busy_accounts and not api.GEN_LOCK.locked()
+            ready.set()
+            finished.wait(3)
+        listener.listen.side_effect=observe
+        relay.inbox=listener
+    api.engine.chat_stream.side_effect=detached
+    stream=api.safe_chat_stream({},prompt,None,30,'id0001')
+    for part in stream:
+        if isinstance(part,rs.Activity) and part.info.get('thread'):break
+    stream.close()
+    try:
+        assert ready.wait(3)
+        lookup=next(r.endpoint for r in api.app.routes if getattr(r,'path','')=='/studio-chat/recovered')
+        req=rs.RecoveryRequest(account='id0001',thread='confirmed',delivery_id=prompt.delivery_id)
+        assert lookup(req)==dict(thread='confirmed',inbox='demo')
+        for key,val in (('thread','other'),('account','id0000'),('delivery_id',str(uuid4()))):
+            assert not lookup(req.model_copy(update={key:val}))
+        assert api.engine.chat_stream.call_count==1
+    finally:finished.set()
+    print('SSE disconnect releases leases, reconnect requires exact account, thread and delivery')
     # P3. Leave the engine's real semaphore, account selection, event queue,
     # worker threads and cleanup intact. Substitute network I/O and disk writes.
     reset(1000)
