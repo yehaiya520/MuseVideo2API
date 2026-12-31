@@ -16,6 +16,7 @@ root = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(root))
 from chat_documents import attach_markdown, EDITOR
 import reply_widgets
+from reply_stream import markdown_refs
 
 source = '# 文件名\n\n测试文字\n\n## 春\n\n| A | B |\n|---|---|\n| **行** | `#998800` |\n\n<img src=x onerror=alert(1)>\n'
 card = 'hatch-chat-file-card-'+'workspace/test.md'.encode().hex()
@@ -78,6 +79,25 @@ def extraction(p):
     p.eval_on_selector_all('body>*:not(span)','els=>els.forEach(el=>el.remove())')
     assert p.evaluate(EDITOR,dict(args,previous='alpha',action='delete'))=={'deleted':True}
     assert p.evaluate('window.deleted')
+    # A long chat mounts the file only after an earlier row is in view.
+    sample=dict(thread='first',widgets=[['hatch-chat-attachment-presentation-file','title',None,None,card],
+        ['other','ignored',None,None,card],['hatch-chat-attachment-presentation-file','',None,None,'invalid']])
+    assert markdown_refs(sample,'A','first')==[dict(kind='markdown',name='test.md',origin=origin)]
+    assert not markdown_refs(sample,'A','other')
+    p.set_content('<div data-hatch-chat-column style="height:200px;overflow:auto">'
+                  '<div data-message-item data-message-id="turn" style="height:800px"></div></div>')
+    p.evaluate("""card=>{
+      const viewport=document.querySelector('[data-hatch-chat-column]');
+      viewport.onscroll=()=>{
+        if(viewport.scrollTop<230||viewport.querySelector('button'))return;
+        const b=document.createElement('button');b.dataset.testid=card;b.textContent='test.md';
+        b.onclick=()=>document.body.insertAdjacentHTML('beforeend',
+          '<span data-testid=hatch-file-editor-file-name>test.md</span>'+
+          '<textarea data-testid=hatch-file-editor-textarea>recovered</textarea>');
+        viewport.firstElementChild.append(b)
+      }
+    }""",card)
+    assert p.evaluate(EDITOR,dict(args,action='read'))=={'text':'recovered'}
 
 
 def run():

@@ -19,6 +19,14 @@ def run(root):
         if path=='/v1/media/clip.mp4':return r.fulfill(content_type='video/mp4',body=video)
         if path=='/studio-chat/recovered':
             body=r.request.post_data_json
+            if body['thread']=='archive':
+                owner='other' if body['delivery_id'].startswith('4') else 'demo'
+                ref={'account':owner,'thread':'archive','card':'hatch-chat-file-card-'+b'brief.md'.hex()}
+                return r.fulfill(json=dict(thread='archive',proof='old' if owner=='other' else 'verified',
+                    bubbles=['交付资料'],layout={'controls':[dict(target=0,options=['下一步'])]},
+                    task=dict(title='资料任务',task_state='已完成',steps=['已开始','已完成'],
+                        details=[dict(index=1,label='已完成',body='原件已交付')]),
+                    documents=[dict(kind='markdown',origin=ref,name='brief.md')]))
             if body['thread']=='uploads':
                 if body['delivery_id'].startswith('1'):
                     return r.fulfill(json=dict(thread='uploads',bubbles=['收到','完成'],
@@ -105,6 +113,13 @@ def run(root):
             file:new File(['RIFF'],'声音.wav',{type:'audio/wav'})}],answer:'请补传\\n\\n收到\\n\\n完成'};
           store.put({...file,time:101,deliveryId:'11111111-1111-1111-1111-111111111111'});
           store.put({...file,time:102,deliveryId:'22222222-2222-2222-2222-222222222222'});
+          for(const digit of ['3','4']){
+            store.put({...shared,time:110+Number(digit),deliveryId:digit.repeat(8)+'-1111-1111-1111-111111111111',
+              thread:{account:'demo',id:'archive',proof:'verified'},prompt:'归档',attachments:[],
+              nativeTitle:'资料任务',nativeState:'进行中',nativeSteps:[{label:'已开始',account:'demo'}],
+              answer:'交付资料',bubbles:['交付资料'],layout:{choices:[0],styles:[[]],order:[['text',0],['file',null]]},
+              widgets:[{kind:'notice',text:'brief.md未能取回，请在 Muse 查看原件。'}]})
+          }
           store.put({...shared,time:103,prompt:'等候附件',attachments:[],answer:'已发出',
               bubbles:['已发出'],layout:{styles:[[]],order:[['text',0],['video',-1]]}});
           await new Promise(ok=>tx.oncomplete=ok);db.close()
@@ -117,6 +132,21 @@ def run(root):
             assert p.locator('#turn-102-0 video').count()==0
             assert '请补传' in p.locator('#turn-102-0').inner_text()
             assert '正在接收' in p.locator('#turn-103-0').inner_text()
+            p.locator('#turn-113-0 .mc-md-card').wait_for(state='attached')
+            assert p.locator('#turn-113-0 .mc-md-card').count()==1
+            assert p.locator('#turn-113-0 .mc-choices').inner_text()=='下一步'
+            assert '未能取回' not in p.locator('#turn-113-0').inner_text()
+            assert '未能取回' in p.locator('#turn-114-0').inner_text()
+            stored=p.evaluate("""async()=>{
+              const db=await new Promise(ok=>{const q=indexedDB.open('mv-main-conversation');q.onsuccess=()=>ok(q.result)});
+              const store=db.transaction('turns').objectStore('turns');
+              const result=await Promise.all([113,114].map(k=>new Promise(ok=>{const req=store.get(k);req.onsuccess=()=>ok(req.result)})));
+              db.close();return result
+            }""")
+            assert stored[0]['nativeState']=='已完成' and len(stored[0]['nativeSteps'])==2
+            assert stored[0]['nativeSteps'][-1]['body']=='原件已交付'
+            assert stored[1]['nativeState']=='进行中' and len(stored[1]['nativeSteps'])==1
+            assert not p.locator('#turn-114-0 .mc-choices,#turn-114-0 .mc-md-card').count()
             assert not posts and not failures,(posts,failures)
         # Fail storage after the server accepted a task. Tracking must continue.
         p.click('[data-t=studio]')

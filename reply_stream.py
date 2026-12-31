@@ -16,7 +16,7 @@ import time
 from fastapi import Depends, HTTPException
 from pydantic import BaseModel, Field
 from reply_widgets import collect, Monitor, TURN_USERS, USER_SELECTORS, CHOICE_GROUP
-from delivery import FILE_GROUPS, Receipt, message_key, read_receipts
+from delivery import FILE_GROUPS, USER_GAPS, Receipt, message_key, read_receipts
 
 # Work only on the text of the assistant bubble. Do not mutate the live page,
 # scrape suggestions outside it, or trim literal code/numbered lists.
@@ -39,8 +39,10 @@ function bodyText(b) {
 }
 var nonEmpty = bs.map(bodyText).filter(Boolean);
 var txt = nonEmpty.length ? nonEmpty[nonEmpty.length-1] : '';
-const lastUser=[...document.querySelectorAll('.hatch-chat-groupable-bubble[class*=chat-user-bubble],.hatch-chat-groupable-bubble[class*=hatch-user-bubble-bg],[data-message-author-role=user]'),...__FILES__]
+const mountedSends=[...document.querySelectorAll('.hatch-chat-groupable-bubble[class*=chat-user-bubble],.hatch-chat-groupable-bubble[class*=hatch-user-bubble-bg],[data-message-author-role=user]'),...__FILES__]
  .filter(e=>!e.closest('aside,nav,dialog,[role=dialog],form,[hidden],[aria-hidden=true],[data-testid^=hatch-status-panel],[data-testid^=hatch-side-chats]'))
+ .filter(e=>e.getClientRects().length);
+const lastUser=[...mountedSends,...__USER_GAPS__(mountedSends)]
  .sort((a,b)=>a===b?0:(a.compareDocumentPosition(b)&4)?-1:1).at(-1);
 // A previous assistant bubble can remain mounted until the new reply starts.
 if(lastUser&&!bs.some(b=>(lastUser.compareDocumentPosition(b)&4)&&bodyText(b)))txt='';
@@ -58,7 +60,7 @@ if(lastUser && (!bs.length || !(lastUser.compareDocumentPosition(bs.at(-1))&4) |
 def clean_probe(js):
     before, start, rest = js.partition('var nonEmpty=')
     _, end, after = rest.partition('var stop=')
-    return before + CLEAN.replace("__FILES__",FILE_GROUPS) + end + after if start and end else js
+    return before + CLEAN.replace("__FILES__",FILE_GROUPS).replace("__USER_GAPS__",USER_GAPS) + end + after if start and end else js
 
 
 class Widgets(str):
@@ -977,6 +979,25 @@ def read_delivery(media,request):
         return {}
 
 
+def markdown_refs(snapshot,account,thread):
+    """Recoverable file references only, never copy raw widget payloads."""
+    if not thread or (snapshot or {}).get('thread')!=thread:return []
+    result=[]
+    for item in snapshot.get('widgets') or []:
+        if not isinstance(item,list) or len(item)!=5 or not str(item[0]).startswith('hatch-chat-attachment-presentation-file'):
+            continue
+        card=item[4]
+        if not isinstance(card,str) or not re.fullmatch(r'hatch-chat-file-card-(?:[a-fA-F0-9]{2}){1,2048}',card):
+            continue
+        try:
+            name=bytes.fromhex(card.rsplit('-',1)[1]).decode('utf8').split('/')[-1]
+        except UnicodeDecodeError:
+            continue
+        if re.search(r'\.(?:md|markdown)$',name,re.I):
+            result.append(dict(kind='markdown',name=name,origin=dict(account=account,thread=thread,card=card)))
+    return result
+
+
 class Inbox:
     """A finished turn can still receive messages. Keep its page on its owner
     thread, without holding a generation slot or an account lease."""
@@ -1022,11 +1043,14 @@ class Inbox:
         if snap.get('texts') and self.layout:
             fields.update(bubbles=snap['texts'],layout=self.layout)
         if snap.get('proof'):fields['proof']=snap['proof']
+        documents=markdown_refs(snap,self.account,self.thread)
+        if documents:fields['documents']=documents
         task=self.turn.monitor.last
         if task.get('task_state') and task.get('title'):
-            fields['task']={k:task[k] for k in ('title','task_state','description','steps') if k in task}
-            previews=[step for step in task.get('details',[]) if step.get('assets') or step.get('documents')]
-            if previews:fields['task']['details']=previews
+            fields['task']={k:task[k] for k in ('title','task_state','description','steps','schedule') if k in task}
+            # A verified receipt can restore a late final step and its text
+            # even when there is no separate attachment on that step.
+            if task.get('details'):fields['task']['details']=task['details']
         try:
             remember_delivery(self.turn.engine.cfg.media_dir,self.delivery,self.files,self.thread,**fields)
         except OSError:
@@ -1085,14 +1109,15 @@ class Inbox:
             # A separate reply may finish the task after the chat stream ends.
             # Resume only the matched panel, never an arbitrary recent task.
             try:
-                fields=('title','description','steps','details','history','task_state','generating')
+                fields=('title','description','steps','details','history','task_state','generating','schedule')
                 updates=turn.monitor.finish_sample(self.closed) or {}
                 if any(k in updates for k in fields):
                     change['task']={k:task[k] for k in fields if k in task}
             finally:
                 turn.monitor.finish(False)
         self.snapshot=snapshot
-        if change and self.delivery and (self.files or self.detached or (self.layout or {}).get("controls")):
+        if change and self.delivery and (self.files or self.detached or (self.layout or {}).get("controls")
+                                         or markdown_refs(snapshot,self.account,self.thread)):
             self.checkpoint()
         if change:
             with self.lock:
@@ -1335,7 +1360,9 @@ def chat_scheduler(api, inboxes=None):
                         if delivery_id and listener.account==aid and listener.thread:
                             listener.delivery=LateReceipt(account=aid,delivery_id=delivery_id)
                             listener.files=files
-                            if files or (listener.layout or {}).get("controls") or stop.is_set() and listener.snapshot:listener.checkpoint()
+                            if (files or (listener.layout or {}).get("controls") or stop.is_set() and listener.snapshot
+                                    or markdown_refs(listener.snapshot,aid,listener.thread)):
+                                listener.checkpoint()
                         with inbox_lock:
                             for other in inboxes.values():
                                 # A different thread can still deliver a late file.
@@ -1635,11 +1662,14 @@ LAST_USER = (r"""(()=>{
  __SELECTORS__
  const users=[...document.querySelectorAll(user)].filter(e=>!e.closest(outside)&&e.getClientRects().length);
  const last=users.at(-1);
- const file=__FILES__.filter(e=>!e.closest(outside)&&e.getClientRects().length).at(-1);
+ const files=__FILES__.filter(e=>!e.closest(outside)&&e.getClientRects().length);
+ const file=files.at(-1);
+ const gap=__USER_GAPS__([...users,...files]).at(-1);
+ if(gap&&(!last||(last.compareDocumentPosition(gap)&4))&&(!file||(file.compareDocumentPosition(gap)&4)))return null;
  if(file&&file===last)return {file:true,text:last.innerText};
  if(file&&(!last||(last.compareDocumentPosition(file)&4)))return {file:true};
  return last?{text:last.innerText}:null
-})()""".replace('__SELECTORS__',USER_SELECTORS).replace('__FILES__',FILE_GROUPS))
+})()""".replace('__SELECTORS__',USER_SELECTORS).replace('__FILES__',FILE_GROUPS).replace('__USER_GAPS__',USER_GAPS))
 
 
 def matches_thread(last, thread, expected, proof):

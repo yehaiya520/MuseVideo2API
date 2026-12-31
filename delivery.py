@@ -13,6 +13,14 @@ log = logging.getLogger("musevideo.delivery")
 # Only match definitive, first-party exhaustion messages in a new assistant reply.
 WEEKLY = (r"(?:你|您)?已(?:经)?达(?:到)?(?:了)?(?:本周|每周|近\s*7\s*天)(?:的)?视频生成数量上限|"
           r"(?:近|最近|过去)\s*7\s*天的?视频生成(?:次数|额度|配额)\s*已(?:经)?(?:用完|耗尽|用尽)")
+# Long conversations retain native user rows while the bubble inside is
+# unmounted. They separate turns but are never evidence of a successful send.
+USER_GAPS = r"""(mounted=>{
+ const selector='[data-hatch-chat-column] [data-message-item][data-message-id][data-message-role=user]';
+ const loaded=new Set(mounted.map(n=>n.closest(selector)));
+ return [...document.querySelectorAll(selector)].filter(n=>!loaded.has(n)&&n.getClientRects().length&&
+   !n.closest('aside,nav,form,dialog,[role=dialog],[hidden],[aria-hidden=true],[data-testid^=hatch-status-panel],[data-testid^=hatch-side-chats]'))
+})"""
 # Muse renders the receipt beside the user bubble, inside group/msg. Never
 # scan a page tail: another user bubble may already have its own answer.
 # Muse can mount an audio transcript (initially "[Voice note]") inside
@@ -46,7 +54,9 @@ RECEIPTS = r"""(function(keys){
  const nodes=[...document.querySelectorAll(user+','+agent)].filter(n=>visible(n)&&
    !(n.matches(agent)&&n.closest('[class~="group/msg"]')?.querySelector(user)));
  const groups=__FILE_GROUPS__;
- const users=[...new Set([...nodes.filter(n=>n.matches(user)),...groups.filter(visible)])]
+ const mounted=[...nodes.filter(n=>n.matches(user)),...groups.filter(visible)];
+ const gaps=__USER_GAPS__(mounted);
+ const users=[...new Set([...mounted,...gaps])]
     .sort((a,b)=>a===b?0:(a.compareDocumentPosition(b)&4)?-1:1);
  const sending=/^(?:仍在发送中?|正在发送中?|发送中|still sending|sending)$/i;
  const uncertain=/^(?:未确认送达|尚未确认送达|送达未确认|delivery not confirmed|delivery unconfirmed)$/i;
@@ -74,6 +84,7 @@ RECEIPTS = r"""(function(keys){
    const key=keys[i];
    let index=from-1;
    for(;index>=0;index--){
+     if(gaps.includes(users[index]))continue;
      // Muse includes a screen-reader author line ("你：\n\n") in innerText.
      // Check the literal form too, since a user may type that same prefix.
      if(typeof key==='object'&&key){
@@ -113,7 +124,7 @@ RECEIPTS = r"""(function(keys){
    results.unshift(result)
  }
  return results
-})""".replace("__FILE_GROUPS__",FILE_GROUPS).replace("__CAPTION__",CAPTION_MATCH)
+})""".replace("__USER_GAPS__",USER_GAPS).replace("__FILE_GROUPS__",FILE_GROUPS).replace("__CAPTION__",CAPTION_MATCH)
 
 
 def message_key(text):

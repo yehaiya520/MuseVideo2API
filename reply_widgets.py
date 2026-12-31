@@ -6,7 +6,7 @@ import threading
 import time
 from pathlib import Path
 
-from delivery import CAPTION_MATCH, FILE_GROUPS
+from delivery import CAPTION_MATCH, FILE_GROUPS, USER_GAPS
 
 # A single Muse request may span several sends. Check the entire ordered
 # sequence before opening a card. Never open links found in message text.
@@ -17,9 +17,12 @@ USER_SELECTORS = r"""
 TURN_USERS = r"""(keys=>{
  __SELECTORS__
  const groups=__GROUPS__;
- const users=[...new Set([...document.querySelectorAll(user),...groups])].filter(e=>!e.closest(outside))
+ const mounted=[...new Set([...document.querySelectorAll(user),...groups])].filter(e=>!e.closest(outside)&&e.getClientRects().length);
+ const gaps=__USER_GAPS__(mounted);
+ const users=[...mounted,...gaps]
    .sort((a,b)=>a===b?0:(a.compareDocumentPosition(b)&4)?-1:1).slice(-keys.length);
  if(users.length!==keys.length||!users.every((e,i)=>{
+   if(gaps.includes(e))return false;
    if(keys[i]?.attachment!=null)return groups[keys[i].attachment]===e;
    const s=e.innerText||'',matches=t=>t.replace(/\s+/g,'').slice(0,512)===keys[i];
    const plain=s.replace(/^\s*(?:你|您|You)\s*[:：][ \t]*\n+/i,'');
@@ -27,7 +30,7 @@ TURN_USERS = r"""(keys=>{
    return matches(s)||matches(plain)
  }))return null;
  return users
-})""".replace('__SELECTORS__',USER_SELECTORS).replace('__GROUPS__',FILE_GROUPS).replace('__CAPTION__',CAPTION_MATCH)
+})""".replace('__SELECTORS__',USER_SELECTORS).replace('__USER_GAPS__',USER_GAPS).replace('__GROUPS__',FILE_GROUPS).replace('__CAPTION__',CAPTION_MATCH)
 
 SCAN = r"""
 const outside='form,aside,nav,dialog,[role=dialog],[hidden],[aria-hidden=true],[data-testid^=hatch-status-panel],[data-testid^=hatch-side-chats]';
@@ -403,11 +406,24 @@ STATUS = r"""((prompt,started,open,title,seen,canOpen,reading)=>{
    // identifies the task, never the title of a document inside its detail.
    const headings=[...dialog.querySelectorAll('h1,h2,[data-testid="task-title"]')].filter(h=>
      !h.closest('[data-testid^="hatch-chat-file-card-"],[hidden],[aria-hidden=true]')&&h.getClientRects().length);
-   const taskHeading=headings.find(h=>h.dataset.testid==='task-title')||headings.find(h=>/^(进行中|已完成|未完成|已屏蔽|Blocked|In progress|Completed|Failed|已取消|失败|Cancelled)\s/i.test(h.innerText))||headings.find(h=>h.tagName==='H1');
-   if(!title||!compact(taskHeading?.innerText||dialog.innerText).includes(compact(title)))return out;
+   const statePattern=/^(已完成|未完成|进行中|已取消|失败|错误|已屏蔽|已定时|Blocked|Completed|Failed|Error|In progress|Cancelled|Scheduled)$/i;
+   const lines=dialog.innerText.trim().split('\n').map(s=>s.trim());
+   const state=statePattern.test(lines[0])?lines[0]:'';
+   const taskHeading=headings.find(h=>h.dataset.testid==='task-title')||
+     headings.find(h=>statePattern.test(h.innerText.split('\n')[0].trim()))||headings.find(h=>h.tagName==='H1');
+   if(!title)return out;
+   // Schedules have a separate read-only summary here. No synthetic steps,
+   // no clicking permission, run, toggle or delete controls during polling.
+   if(/^(已定时|Scheduled)$/i.test(state)){
+     const toggle=dialog.querySelector('[role=switch][aria-checked]');
+     if(!toggle?.getClientRects().length||toggle.closest('[hidden],[aria-hidden=true]')||
+        !headings.some(h=>h.innerText.trim()===title)||lines[1]!==title)return out;
+     return {...out,task_state:state,schedule:{enabled:toggle.getAttribute('aria-checked')==='true',
+       body:lines.slice(2).join('\n').trim()}}
+   }
+   if(!compact(taskHeading?.innerText||dialog.innerText).includes(compact(title)))return out;
    const buttons=[...dialog.querySelectorAll('button.items-start')].filter(b=>b.innerText.trim()&&b.getClientRects().length);
    if(!buttons.length)return out;
-   const state=dialog.innerText.split('\n').slice(0,1).map(s=>s.trim()).find(s=>/^(已完成|未完成|进行中|已取消|失败|已屏蔽|Blocked|Completed|Failed|In progress|Cancelled)$/i.test(s));
    if(state)out.task_state=state;
    const steps=[],rows=[];
    const first=buttons[0],rect=first.getBoundingClientRect();
@@ -424,7 +440,7 @@ STATUS = r"""((prompt,started,open,title,seen,canOpen,reading)=>{
    let lastGroup;
    for(const b of buttons.slice(0,240)){
      if(pane?.contains(b))continue;
-     const label=clean(b.innerText).slice(0,540);
+     const label=clean(b.innerText);
      if(!label)continue;
      let group='';
      for(let n=b.parentElement;n&&n!==dialog&&n.getBoundingClientRect().width<=rect.width+50;n=n.parentElement){
@@ -567,9 +583,9 @@ STATUS = r"""((prompt,started,open,title,seen,canOpen,reading)=>{
          seen[index]=label
        }
      }
-     const priority=s=>/失败|未通过|被拒|拦截|error|fail|reject|blocked/i.test(s)?-1:/^(已完成|摘要|Done|Completed|Summary)$/i.test(s)?0:/\.(jpg|png|mp4|wav)\b|生成.*视频|generat.*video|关键帧|转录/i.test(s)?1:2;
+     const priority=s=>/失败|未通过|被拒|拦截|error|fail|reject|blocked/i.test(s)?-1:/^(已完成|摘要|Done|Completed|Summary)$/i.test(s)?0:/\.(jpg|png|mp4|wav)\b|生成.*视频|generat.*video|关键帧|转录/i.test(s)?1:/^(已开始|Started)$/i.test(s)?3:2;
      const next=rows.filter(({b,label,index})=>b.getBoundingClientRect().left<pane.getBoundingClientRect().left&&
-        !b.disabled&&!b.querySelector('a,input')&&!/^(已开始|正在生成[…\.]*|Started|Generating\.*)$/i.test(label)&&
+        !b.disabled&&!b.querySelector('a,input')&&!/^(正在生成[…\.]*|Generating\.*)$/i.test(label)&&
         seen[index]!==label&&b.dataset.mvTried!==started+label).sort((a,b)=>priority(a.label)-priority(b.label))[0];
      if(next){
        for(const {b} of rows)delete b.dataset.mvSelected;
@@ -597,8 +613,8 @@ STATUS = r"""((prompt,started,open,title,seen,canOpen,reading)=>{
       const token=body.slice(i,i+3);
       if(queries.some(q=>q.includes(token))&&!/^(文件附|生成一|可下载|ark|mar|dow|own|kdo|rkd|文档文|的文件|的语音)$/.test(token)){match=true;break}
     }
-    if(!match||canOpen==='resume'&&parts[0].slice(0,120)!==title)continue;
-    out.title=parts[0].slice(0,120);out.description=parts.slice(1,-1).join(' ').slice(0,220);
+    if(!match||canOpen==='resume'&&parts[0]!==title)continue;
+    out.title=parts[0];out.description=parts.slice(1,-1).join(' ');
     b.click();out.open=true;
     break
  }
@@ -939,7 +955,14 @@ class Monitor:
             if not isinstance(info,dict):
                 return
             if info.pop('_closed',False) and not final:self.open=False
-            self.panel_ready=bool(info.get('steps') and info.get('task_state'))
+            self.panel_ready=bool((info.get('steps') or info.get('schedule')) and info.get('task_state'))
+            if info.get('steps') or info.get('open') and self.last.get('title')!=info.get('title'):
+                self.last.pop('schedule',None)
+            if info.get('schedule') and self.last.get('steps'):
+                self.details.clear()
+                self.last.pop('steps',None)
+                self.last.pop('details',None)
+                info.update(details=[],generating={})
             if info.pop('open',False):
                 if self.last.get('title')!=info.get('title'):
                     if self.last.get('steps'):

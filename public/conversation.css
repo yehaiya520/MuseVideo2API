@@ -453,14 +453,14 @@ body:has(#operations:not([hidden]) .mc:not([hidden])){background:#fbfbfb}
 .mc-task-icon.active{color:#92969a}
 .mc-task-icon.failed{color:#ae3930}
 .mc-task>span{flex:1;display:grid;grid-template-columns:minmax(0,1fr);min-width:0;color:#65686c;font:400 14px/19px "Segoe UI","Microsoft YaHei UI",sans-serif;letter-spacing:-.2px}
-.mc-task strong{font-weight:400;color:#141517;white-space:nowrap;text-overflow:ellipsis;overflow:hidden}
+.mc-task strong{font-weight:500;line-height:20px;color:#141517;white-space:nowrap;text-overflow:ellipsis;overflow:hidden}
 .mc-task span span{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;overflow-wrap:anywhere}
 .mc-task time{font-size:12px;line-height:18px;letter-spacing:0}
 #operations .mc .mc-rail button:last-child{display:none}
 #operations .mc .mc-detail{--pane:#fbfbfb;--rail:#f3f4f5;--picked:#e0e2e4;--muted:#65676c;--line:#e1e2e3;background:var(--pane);color:#151619;width:min(1120px,94vw);height:min(720px,88dvh);padding:0;border:0;box-shadow:0 10px 40px #0002;border-radius:27px;overflow:hidden;text-align:left}
 .mc-detail-head{height:85px;border-bottom:1px solid var(--line);padding:13px 60px 13px 24px;position:relative}
 #operations .mc-detail-head small{display:inline-block;font:600 13px/16px "Segoe UI","Microsoft YaHei UI",sans-serif;padding:3px 10px;border-radius:7px;color:inherit}
-.mc-detail-head .ok{background:#e1f8e4}.mc-detail-head .bad{background:#ffe4df}
+.mc-detail-head .ok{background:#e6fbe5}.mc-detail-head .bad{background:#ffefee}
 .mc-detail-head strong{display:block;font-size:18px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:8px}
 #operations .mc .mc-detail-head button{position:absolute;top:14px;right:16px;background:white;padding:5px;width:32px;box-shadow:var(--shadow)}
 .mc-split{display:grid;grid-template-columns:clamp(265px,31%,360px) minmax(0,1fr);height:calc(100% - 85px)}
@@ -704,19 +704,19 @@ body:has(#operations:not([hidden]) .mc:not([hidden])){background:#fbfbfb}
 }
 #operations .mc .mc-detail .mc-detail-head small{font-size:12px;line-height:16px;padding:2px 10px;border-radius:6px}
 #operations .mc .mc-detail .mc-detail-head button{width:29px;height:29px;min-height:29px;padding:5px}
-#operations .mc .mc-detail .mc-detail-head strong{line-height:1.4;font-weight:700}
+#operations .mc .mc-detail .mc-detail-head strong{line-height:26px;font-weight:600}
 #operations .mc .mc-summary{font:inherit;text-align:left;scrollbar-gutter:stable;scrollbar-color:var(--muted) transparent}
-#operations .mc .mc-summary h2{font:700 18px/1.4 "Segoe UI","Microsoft YaHei UI",sans-serif;margin:0 0 11px;letter-spacing:-.2px}
+#operations .mc .mc-summary h2{font:600 18px/26px "Segoe UI","Microsoft YaHei UI",sans-serif;margin:0 0 11px;letter-spacing:-.2px}
 #operations .mc .mc-summary h3{font-size:16px;line-height:1.4;color:inherit;border:none;margin:14px 0 8px;padding:0}
 #operations .mc .mc-summary .mc-hint{display:block;color:var(--muted);margin:10px 0;text-align:left;font-size:13px}
 #operations .mc .mc-summary .mc-owner{font-size:12px;line-height:18px;margin-top:22px;overflow-wrap:anywhere}
 #operations .mc .mc-summary>button:not(.mc-file){margin:10px 8px 0 0;font-size:13px;padding:6px 11px}
 #operations .mc .mc-summary>.mc-file{display:flex;max-width:100%;padding:6px;border-radius:18px;background:var(--code);color:inherit}
 #operations .mc .mc-report{min-width:0;white-space:normal;color:inherit}
-#operations .mc .mc-report :is(p,ul,ol,li){color:inherit;font:inherit;line-height:1.46;white-space:pre-wrap;text-align:left;overflow-wrap:anywhere}
+#operations .mc .mc-report :is(p,ul,ol,li){color:inherit;font:inherit;line-height:20px;white-space:pre-wrap;text-align:left;overflow-wrap:anywhere}
 #operations .mc .mc-report p{margin:0 0 8px}
 #operations .mc .mc-report :is(ul,ol){margin:6px 0 12px;padding-left:22px;white-space:normal}
-#operations .mc .mc-report li{display:list-item;margin:0;padding:4px 0}
+#operations .mc .mc-report li{display:list-item;margin:0;padding:4px 0 4px .25em}
 .mc-report li::marker{font-size:.82em}
 .mc-report code,.mc-step-body code{font:1em/1.42 "Cascadia Mono",Consolas,monospace;color:var(--fade);background:var(--code);padding:0 2px;letter-spacing:0}
 #operations .mc .mc-report .mc-command{background:var(--code);margin:6px 0 8px;border-radius:12px;overflow:hidden;max-width:100%;color:var(--fade)}
@@ -751,13 +751,16 @@ body:has(#operations:not([hidden]) .mc:not([hidden])){background:#fbfbfb}
 .mc-marker.terminal.completed svg{background:var(--ink);color:var(--ink);border-radius:50%}
 .mc-marker.terminal.completed path{stroke:var(--pane);stroke-width:2.1}
 @media(min-width:691px){
- #operations .mc .mc-detail{width:min(1066px,97vw);height:min(710px,95dvh);max-width:98vw;max-height:96dvh;border-radius:32px}
+ #operations .mc .mc-detail{width:min(960px,97vw);height:min(700px,95dvh);max-width:98vw;max-height:96dvh;border-radius:40px}
  .mc-detail-head{box-sizing:border-box;height:87px;padding:16px 60px 14px 24px}
  #operations .mc .mc-detail-head button{top:16px;right:16px}
  .mc-split{height:calc(100% - 87px);grid-template-columns:clamp(244px,33.33%,320px) minmax(0,1fr)}
  .mc-steps{padding:10px 12px;scrollbar-color:#888 transparent}
- #operations .mc .mc-steps>button{padding:11px 16px 11px 10px;font-size:13px;line-height:18px;gap:11px;font-weight:400}
- .mc-marker svg{width:15px;height:15px}
+ #operations .mc .mc-steps>button{padding:8px 16px 8px 8px;font-size:13px;line-height:18px;gap:10px;font-weight:400}
+ .mc-task span span{font-size:13px;line-height:18px}
+ .mc-marker{width:18px;height:24px}
+ .mc-step-copy{align-self:center}
+ .mc-marker svg{width:14px;height:14px}
  .mc-marker svg path{stroke-width:1.55}
  .mc-marker.terminal.completed{color:var(--ink)}
  #operations .mc .mc-steps>h3{font-size:12px;margin:20px 4px 9px;padding:20px 4px 0}
@@ -878,7 +881,7 @@ body:has(#operations:not([hidden]) .mc:not([hidden])){background:#fbfbfb}
 #operations .mc .mc-native .mc-site-action:hover{text-decoration:underline}
 #operations .mc .mc-site-icon svg{width:20px;height:20px}
 
-#operations .mc .mc-summary .mc-report :not(pre)>code{font:400 1em/1.45 "Courier New",monospace;color:inherit}
+#operations .mc .mc-summary .mc-report :not(pre)>code{font:400 15px/20px "Courier New",monospace;color:inherit}
 #operations .mc .mc-summary .mc-tiles.video.single .mc-tile>svg{left:50%;bottom:50%;width:20px;height:20px;transform:translate(-50%,50%)}
 #operations .mc .mc-summary .mc-tiles.video.single .mc-tile:not(:hover):not(:focus-visible)>time{opacity:0}
 
@@ -948,3 +951,8 @@ body:has(#operations:not([hidden]) .mc:not([hidden])){background:#fbfbfb}
  .mc-print{display:block;background:white;color:black}
  .mc-print tr{break-inside:avoid}
 }
+
+#operations .mc .mc-detail.mc-scheduled{width:min(420px,96vw);height:auto;max-height:90dvh;overflow:auto;border-radius:24px;margin:auto}
+#operations .mc .mc-scheduled .mc-detail-head strong{font-size:16px;line-height:22px}
+.mc-schedule-body{padding:16px 24px;white-space:pre-wrap;overflow-wrap:anywhere;line-height:20px}
+#operations .mc .mc-schedule-note{padding:12px 24px 18px;color:var(--muted);background:var(--rail);font-size:12px;line-height:18px;margin:0}

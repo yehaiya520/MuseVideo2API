@@ -94,7 +94,31 @@ EDITOR = r"""(async ({target,card,task,action,previous,text})=>{
  let scope=document;
  const match=()=>[...scope.querySelectorAll('[data-testid="'+card+'"]')].find(e=>
    e.getClientRects().length&&!e.closest('nav,aside,form,[hidden],[aria-hidden=true],[class*=chat-user-bubble]'));
- if(!await wait(match,task?3500:14000)&&task){
+ // A card higher in a virtualized thread has no DOM node at the bottom.
+ // Search overlapping viewports on this dedicated editor page only.
+ const locate=async()=>{
+   if(await wait(match,1600))return true;
+   const end=Date.now()+(task?1900:12400);
+   let forward=true;
+   while(Date.now()<end){
+     if(location.origin+location.pathname!==target)throw Error('thread');
+     if(match())return true;
+     let view=document.querySelector('[data-hatch-chat-column] [data-message-item][data-message-id]');
+     while(view&&(!/auto|scroll/.test(getComputedStyle(view).overflowY)||view.scrollHeight<=view.clientHeight+2))
+       view=view.parentElement;
+     if(view&&view.clientHeight){
+       const dir=getComputedStyle(view).flexDirection==='column-reverse'?-1:1;
+       const offset=view.scrollTop*dir,max=view.scrollHeight-view.clientHeight;
+       if(offset>=max-2)forward=false;
+       else if(offset<=2)forward=true;
+       const next=offset+view.clientHeight*(forward ? .72 : -.72);
+       view.scrollTop=dir*Math.max(0,Math.min(max,next))
+     }
+     await sleep(620)
+   }
+   return !!match()
+ };
+ if(!await locate()&&task){
    // Some documents are presented only on the native task summary.
    const tasks=[...document.querySelectorAll('[data-testid=hatch-status-panel-sliding-surface] button.items-start')]
      .filter(b=>b.innerText.split('\n')[0].trim()===task);
@@ -106,7 +130,7 @@ EDITOR = r"""(async ({target,card,task,action,previous,text})=>{
  }
  await sleep(650);
  const item=match();
- if(!item||get('header'))return {error:'找不到原会话中的文件卡片。'};
+ if(location.origin+location.pathname!==target||!item||get('header'))return {error:'找不到原会话中的文件卡片。'};
  item.click();
  let name=await wait(()=>get('file-name'),3600);
  if(!name&&!get('header')&&match()){

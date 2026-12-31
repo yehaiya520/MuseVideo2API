@@ -40,6 +40,7 @@
    trash:'M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15M10 10v7m4-7v7',
    source:'M7 7l-5 5 5 5m10-10 5 5-5 5M14 3l-4 18',
    chevron:'M4.5 8.5 12 16l7.5-7.5',
+   scheduled:'M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0ZM12 6v6l4 2',
    note:'M7 2h10q3 0 3 3v14q0 3-3 3H7q-3 0-3-3V5q0-3 3-3ZM8 8h8m-8 5h5',
    screen:'M5 3h14q3 0 3 3v9q0 3-3 3H5q-3 0-3-3V6q0-3 3-3ZM10 18v3m4-3v3m-7 0h10',
    pencil:'m4 20 1.4-5.2L16.7 3.5a2.7 2.7 0 0 1 3.8 3.8L9.2 18.6 4 20Zm10.7-14.5 3.8 3.8',
@@ -1736,10 +1737,17 @@
    if(Array.isArray(info.assets))r.nativeAssets=taskAssets(info.assets);
    if(typeof info.reply==='string')r.mediaReply=info.reply;
    if(info.title){
-     if(r.nativeTitle&&r.nativeTitle!==info.title){delete r.nativeState;delete r.nativeSteps;delete r.nativeGenerating;delete r.nativeSummary}
+     if(r.nativeTitle&&r.nativeTitle!==info.title){delete r.nativeSchedule;delete r.nativeState;delete r.nativeSteps;delete r.nativeGenerating;delete r.nativeSummary}
      r.nativeTitle=info.title
    }
-   if(typeof info.task_state==='string')r.nativeState=info.task_state;
+   if(typeof info.task_state==='string'){
+     r.nativeState=info.task_state;
+     if(!/^(已定时|Scheduled)$/i.test(info.task_state))delete r.nativeSchedule
+   }
+   if(info.schedule&&typeof info.schedule.body==='string'){
+     r.nativeSchedule=info.schedule;
+     delete r.nativeSteps;delete r.nativeGenerating
+   }
    if(info.description)r.nativeSummary=info.description;
    if(info.generating)r.nativeGenerating=info.generating;
    if(Array.isArray(info.steps)&&info.steps.length){
@@ -1797,7 +1805,7 @@
        if(r.nativeSteps?.length)past.push({account:r.nativeAccount,title:r.nativeTitle||r.prompt,
          steps:r.nativeSteps.map(ev=>ev.label),details:r.nativeSteps.map((ev,index)=>({...ev,index}))});
        delete r.liveQuestion;delete r.receipt;delete r.liveLabel;delete r.bubbles;delete r.layout;applyMoods(r,[]);drawReceipt(r);
-       delete r.nativeState;delete r.undelivered;delete r.nativeTitle;delete r.nativeSummary;delete r.nativeSteps;delete r.nativeGenerating;delete r.nativeHistory;delete r.nativeAssets;delete r.mediaReply;
+       delete r.nativeSchedule;delete r.nativeState;delete r.undelivered;delete r.nativeTitle;delete r.nativeSummary;delete r.nativeSteps;delete r.nativeGenerating;delete r.nativeHistory;delete r.nativeAssets;delete r.mediaReply;
        for(const f of r.followups||[]){
          if(!f.account||sameOwner(f.account,account))continue;
          if(f.state==='posting'&&!f.submitted&&!f.question){
@@ -2061,14 +2069,16 @@
    const officialDone=/^(已完成|Completed)$/i.test(official);
    const officialRunning=/^(进行中|In progress)$/i.test(official);
    const blocked=/^(已屏蔽|Blocked)$/i.test(official);
-   const officialFailure=/^(未完成|已取消|失败|Failed|Cancelled)$/i.test(official);
-   const failed=officialFailure||(!officialRunning&&!officialDone&&!!((r?.error&&!paused)||r?.undelivered||t?.error||['failed','cancelled'].includes(mvTaskState(t?.status))));
-   const receiving=pendingVideo(r)&&!lost&&!blocked&&!failed&&!r.stopped;
-   const done=!receiving&&!blocked&&!failed&&!officialRunning&&!!(officialDone||!lost&&(r?.receivedAt||r?.answer||
+   const scheduled=/^(已定时|Scheduled)$/i.test(official);
+   const schedule=scheduled?(native?.schedule||r?.nativeSchedule||{}):null;
+   const officialFailure=/^(未完成|已取消|失败|错误|Error|Failed|Cancelled)$/i.test(official);
+   const failed=officialFailure||(!blocked&&!scheduled&&!officialRunning&&!officialDone&&!!((r?.error&&!paused)||r?.undelivered||t?.error||['failed','cancelled'].includes(mvTaskState(t?.status))));
+   const receiving=!scheduled&&pendingVideo(r)&&!lost&&!blocked&&!failed&&!r.stopped;
+   const done=!scheduled&&!receiving&&!blocked&&!failed&&!officialRunning&&!!(officialDone||!lost&&(r?.receivedAt||r?.answer||
      (r?.output&&r!==activeTurn)||mvTaskState(t?.status)==='completed'));
    const needsChoice=r?.liveQuestion&&!r.followups?.some(f=>f.question===r.liveQuestion.id);
    const textReply=r?.kind==='chat'&&r.answer&&!r.output&&!r.nativeAssets?.length&&!r.widgets?.length;
-   const state=officialFailure||blocked?official:receiving?'正在接收视频':officialDone?official:lost?'接收已断开':officialRunning?official:r?.stopped?'已请求中止':failed?'未完成':done?(textReply?'已回复':'已完成'):paused?'查询暂停':needsChoice?'等待选择':t?.status==='queued'?'排队中':'进行中';
+   const state=officialFailure||blocked||scheduled?official:receiving?'正在接收视频':officialDone?official:lost?'接收已断开':officialRunning?official:r?.stopped?'已请求中止':failed?'未完成':done?(textReply?'已回复':'已完成'):paused?'查询暂停':needsChoice?'等待选择':t?.status==='queued'?'排队中':'进行中';
    const byStep=new Map();
    const eventFrom=(source,label,index)=>{
      if(!byStep.has(source)){
@@ -2128,13 +2138,15 @@
    if(receiving)events.push({label:'工作台正在接收视频',at:last,account,body:'Muse 已返回视频卡片，正在取回可播放的文件。'});
    if(done||failed||blocked){
      const terminal=events.find(e=>!e.history&&!e.section&&(e.label===state||done&&/^(Completed|Done)$/i.test(e.label)));
-     if(!terminal){
+     // The badge and the native step list are independent. Even a completed
+     // panel may contain only its start step, with no summary button.
+     if(!terminal&&!(original?.length&&(officialDone||officialFailure||blocked))){
        const group=events.findIndex(e=>!e.history&&/^(?:子智能体|Subagent)\s*\d+$/i.test(e.label));
        events.splice(group<0?events.length:group,0,{label:state,at:last,body:description,account,terminal:true})
-     }else events[events.indexOf(terminal)]={...terminal,terminal:true}
+     }else if(terminal)events[events.indexOf(terminal)]={...terminal,terminal:true}
    }
    else if(!original?.length&&t&&events.at(-1).label!==mvStage(t)[0])events.push({label:mvStage(t)[0],body:mvStage(t)[2],at:last,account});
-   return {r,t,id,time,prompt,state,account,events,description,done,failed,paused,blocked}
+   return {r,t,id,time,prompt,state,account,events,description,done,failed,paused,blocked,schedule}
  }
  // Remote snapshots are immutable until the next poll. Reuse their timelines
  // on progress ticks, never cache mutable conversation rows or stale aliases.
@@ -2481,13 +2493,12 @@
    }
    refreshOwners(true)
  }
- const stepTitle=text=>text.replace(/^(?:正在运行[：:]\s*)+(?=正在运行)/,'');
  let detailVersion='';
  function drawDetail(item){
    const {state,done,failed,paused,prompt,account,events,description,r,t}=item;
    const compact=matchMedia('(max-width:690px)').matches;
    const reply=r?.mediaReply||t?.mv_activity?.reply||(r?.answer&&answerText(r));
-   const version=JSON.stringify([mvOwners.revision,item.id,state,prompt,account,events,description,reply,compact,chosenStep,
+   const version=JSON.stringify([mvOwners.revision,item.id,state,prompt,account,events,description,reply,compact,chosenStep,item.schedule,
      publishedFiles(t).map(a=>[a.url,a.bytes]),r?.output?.url,r?.earlierVideos,t?.mv_activity?.assets,r?.nativeAssets,r?.widgets?.map(w=>[w.kind,w.name,w.updated])]);
    if(detail.open&&detailVersion===version)return;
    detailVersion=version;
@@ -2495,7 +2506,15 @@
    const head=node('div','mc-detail-head'),main=node('div','mc-split'),steps=node('div','mc-steps'),content=node('div','mc-summary');
    const old=detail.querySelector('.mc-steps'),y=old?.scrollTop||0,summaryY=detail.querySelector('.mc-summary')?.scrollTop||0;
    const heading=node('strong','',prompt);heading.title=prompt;
-   head.append(node('small',done?'ok':failed?'bad':'',state),heading,button('关闭任务',()=>detail.close(),'close'));
+   head.append(node('small',done?'ok':failed||item.blocked?'bad':'',state),heading,button('关闭任务',()=>detail.close(),'close'));
+   detail.classList.toggle('mc-scheduled',!!item.schedule);
+   if(item.schedule){
+     const body=node('div','mc-schedule-body',String(item.schedule.body||description));
+     const note=node('p','mc-schedule-note','工作台仅展示已接收的定时信息。请在对应账号的 Muse 原页管理任务。');
+     detail.replaceChildren(head,body,note);
+     if(focused)head.querySelector('button').focus({preventScroll:true});
+     return
+   }
    const section=events.findLastIndex(step=>step.section);
    const running=events.findLastIndex((ev,i)=>i>section&&/^(正在运行|Running)/i.test(ev.label));
    const group=/^(?:子智能体|Subagent)\s*(\d+)$/i;
@@ -2521,8 +2540,7 @@
    events.forEach((ev,i)=>{
      const sub=ev.label.match(group);
      if(sub||ev.section){steps.append(node('h3','',compact&&sub?'SUBAGENT '+sub[1]:ev.label));return}
-     const short=stepTitle(ev.label);
-     const display=short;
+     const display=ev.label;
      const b=button(display,()=>{
        chosenStep=compact&&chosenStep===keys[i]?null:keys[i];content.scrollTop=0;drawDetail(item)
      });
@@ -2532,8 +2550,8 @@
      const picked=compact?chosenStep===keys[i]:index===i;
      b.ariaPressed=String(picked);b.title=clock(ev.at)+' · '+ev.label;
      const live=i===current&&!ev.generating&&!item.blocked&&!done&&!failed&&!paused&&nativeEnd<0;
-     const icon=failed&&i===lastStep||/失败|failed/i.test(ev.label)?'failed':live?'pending':
-       /搜索|查阅|search/i.test(ev.label)?'research':/编辑|^(生成|创建).*视频素材|^生成.*视频|写入|edited|^generate.*video/i.test(ev.label)?'note':ev.label==='已开始'?'start':'completed';
+     const icon=ev.label==='已开始'?'start':failed&&ev.terminal||/失败|failed/i.test(ev.label)?'failed':live?'pending':
+       /搜索|查阅|search/i.test(ev.label)?'research':/编辑|^(生成|创建).*视频素材|^生成.*视频|写入|edited|^generate.*video/i.test(ev.label)?'note':'completed';
      const marker=node('span','mc-marker '+icon);
      if(icon!=='start')marker.append(glyph(icon));
      if(live)marker.classList.add('mc-spin');
@@ -2556,10 +2574,12 @@
        steps.append(status)
      }
    });
-   const summaryStep=index===lastStep&&(done||failed||item.blocked);
+   const summaryStep=!!ev.terminal;
    const body=String(ev.body||(summaryStep||index===current?description:''));
-   const assets=taskResults(item,ev,summaryStep);
-   const title=summaryStep?'摘要':stepTitle(ev.heading||ev.label);
+   // Completed tasks may have an output without a separate summary row.
+   // Show that output on first open. Selecting a step still scopes its files.
+   const assets=taskResults(item,ev,summaryStep||done&&chosenStep==null&&index===lastStep);
+   const title=ev.heading||(summaryStep?'摘要':ev.label);
    content.append(node('h2','',title));
    const staleAction=summaryStep&&done&&reply&&body===description&&/^(正在|等待|Running|Waiting)/i.test(body);
    if(!staleAction&&body&&body!==ev.label&&body!==title)content.append(taskCopy(body.slice(0,32000)));
@@ -2665,13 +2685,13 @@
    // Reuse unchanged controls on poll, but always resolve clicks against the
    // newest task. Detail steps and result URLs may change without a new title.
    const fields=taskTargets.map(item=>{
-     const desc=item.description.replace(/\s+/g,' ').trim().slice(0,160);
+     const desc=item.description;
      const research=lookup.test(item.prompt)||lookup.test(desc)||item.r?.nativeSteps?.some(s=>lookup.test(s.label))||
        item.t?.mv_activity?.steps?.some?.(s=>lookup.test(s));
      // A completed Muse step and an open reply can coexist. Keep the native
      // state in the details and show the live stream in the activity rail.
      const receiving=item.r===activeTurn&&activeTurn?.kind==='chat';
-     const icon=receiving?'active':item.failed||item.blocked?'failed':item.paused?'note':!item.done?'active':research?'research':'completed';
+     const icon=item.failed||item.blocked?'failed':item.schedule?'scheduled':receiving?'active':item.paused?'note':!item.done?'active':research?'research':'completed';
      const stop=!!((controller||liveKey)&&item.r&&item.r===activeTurn&&(receiving||!item.done&&!item.failed));
      return [desc,icon,stop,stop&&ending,item.id,item.time,item.prompt,item.state,item.account]
    });
@@ -2693,7 +2713,7 @@
      }
      const tasks=groups.get(day);
      const {r}=item;
-     const b=button(item.prompt.slice(0,80),()=>{
+     const b=button(item.prompt,()=>{
        const current=taskTargets[index];
        if(tab===0||tab===4||!current.r)return openDetail(current);
        if(current.r?.liveQuestion){
@@ -4533,8 +4553,13 @@
      const pending=pendingVideo(r);
      // An older client saved only the last question and skipped
      // poster-backed video steps. Backfill only an identical verified turn.
-     const enrich=bound&&!lost&&!pending&&!legacy&&r.answer&&r.layout&&r.followups?.length&&
-       !Array.isArray(r.layout.controls)&&r.bubbles?.length&&rows.indexOf(r)>=rows.length-24;
+     const missingChoice=r.layout?.choices?.length&&!r.widgets?.some(w=>w.kind==='choices');
+     const missingDoc=r.widgets?.some(w=>w.kind==='notice'&&/\.m(?:d|arkdown)未能取回，请在 Muse 查看原件。$/i.test(w.text));
+     const staleSteps=r.nativeTitle&&r.nativeSteps?.length&&(/^(进行中|In progress)$/i.test(r.nativeState)||
+       r.thread?.proof&&r.nativeSteps.some(e=>!e.body&&!e.assets?.length&&!e.documents?.length&&
+         !/^(子智能体|Subagent)\s*\d+$/i.test(e.label)));
+     const enrich=bound&&!lost&&!pending&&!legacy&&r.answer&&r.layout&&r.bubbles?.length&&
+       (missingDoc||staleSteps||!Array.isArray(r.layout.controls)&&(missingChoice||r.followups?.length&&rows.indexOf(r)>=rows.length-24));
      if(!(bound&&(lost||pending||legacy||enrich)||!r.output&&(r.stopped||r.error==='已停止接收回复')))continue;
      const id=r.deliveryId||r.followups?.at(-1)?.id;
      if(!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(id))continue;
@@ -4546,22 +4571,53 @@
        if(enrich){
          if(data.thread!==bound||JSON.stringify(data.bubbles)!==JSON.stringify(r.bubbles)||
             r.answer!==r.bubbles.join('\n\n')||r.thread.account!==r.account||
-            !Array.isArray(data.layout?.controls))continue;
+            r.thread.proof&&data.proof!==r.thread.proof)continue;
          let updated=false;
-         if(data.layout.controls.length&&!r.widgets?.some(w=>w.kind==='choices'&&w.chosen!=null)){
-           r.layout.controls=data.layout.controls;updated=true
+         const controls=data.layout?.controls;
+         if(!Array.isArray(r.layout.controls)&&Array.isArray(controls)&&controls.length&&
+            controls.every(w=>Number.isInteger(w?.target)&&r.bubbles[w.target]!=null&&
+              Array.isArray(w.options)&&w.options.length&&w.options.every(s=>typeof s==='string'&&s.trim()))&&
+            !r.widgets?.some(w=>w.kind==='choices'&&w.chosen!=null)){
+           r.layout.controls=controls;updated=true
+         }
+         // Never replace an edited or deleted file or guess among same-name cards.
+         if(missingDoc&&Array.isArray(data.documents)){
+           for(const [index,w] of r.widgets.entries()){
+             if(w.kind!=='notice')continue;
+             const matches=data.documents.filter(d=>d?.kind==='markdown'&&
+               d.origin?.account===r.account&&d.origin.thread===bound&&
+               /^hatch-chat-file-card-(?:[\da-f]{2}){1,2048}$/i.test(d.origin.card)&&
+               w.text===d.name+'未能取回，请在 Muse 查看原件。');
+             if(matches.length!==1||r.widgets.some(other=>sameFile(other.origin,matches[0].origin))||
+                r.deletedDocuments?.some(x=>sameFile(x,matches[0].origin)))continue;
+             r.widgets[index]=matches[0];updated=true
+           }
          }
          if(r.nativeTitle&&data.task?.title===r.nativeTitle){
+           // A task may complete after the last message. Only extend the exact
+           // same ordered prefix, never roll back, substitute or merge owners.
+           const labels=data.task.steps,state=data.task.task_state;
+           const compatible=staleSteps&&data.proof&&Array.isArray(labels)&&labels.every(s=>typeof s==='string')&&
+             r.nativeSteps.every((s,i)=>s.account===r.account&&s.label===labels[i])&&
+             (r.nativeState===state||/^(进行中|In progress)$/i.test(r.nativeState)&&
+               /^(已完成|Completed|错误|Error|失败|Failed|已屏蔽|Blocked|已取消|Cancelled)$/i.test(state));
+           if(compatible&&(labels.length>r.nativeSteps.length||r.nativeState!==state)){
+             applyTask(r,{steps:labels,task_state:state,generating:data.task.generating||{},description:data.task.description});
+             updated=true
+           }
            for(const d of data.task.details||[]){
              const ev=r.nativeSteps?.[d.index];
-             if(!ev||ev.account!==r.account||ev.label!==d.label||!d.body||d.body!==ev.body)continue;
+             if(!ev||ev.account!==r.account||ev.label!==d.label||!d.body||typeof d.body!=='string')continue;
+             if(compatible&&!ev.body){
+               ev.body=d.body;ev.heading=d.heading;updated=true
+             }
+             if(d.body!==ev.body)continue;
              const media=taskAssets(d.assets);
              if(!media.some(a=>a.kind==='video')||ev.assets?.some(a=>a.kind==='video'))continue;
              ev.assets=media;updated=true
            }
          }
          if(updated){
-           r.layout.controls??=[];
            const row=document.getElementById('turn-'+r.time+'-0');
            if(row)replaceReply(row,r);
            found=true;redraw();await save(r)

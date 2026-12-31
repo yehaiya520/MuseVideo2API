@@ -159,6 +159,13 @@ def run(root, capture=None):
                                'steps':['已开始','已委托重绘','子智能体 01','检查素材'],
                                'details':[dict(index=3,label='检查素材',body='已核实尺寸。')]}))
         remote.extend([
+            dict(id='native-error',prompt='错误样本',kind='video',created_at=now.timestamp()-3,account='B',
+                 status='completed',mv_activity={'title':'官页生成错误','task_state':'错误',
+                    'description':'长摘要'*70+'保留结尾','steps':['已开始','素材生成失败'],
+                    'details':[dict(index=1,label='素材生成失败',body='错误码 `original_error`')]}),
+            dict(id='scheduled',prompt='定时样本',kind='video',created_at=now.timestamp()-4,account='B',
+                 status='completed',mv_activity={'title':'每周提醒','task_state':'已定时',
+                    'schedule':{'enabled':True,'body':'每周一 10:00\n已启用\n运行记录\n成功'}}),
             dict(id='warmup',prompt='测试工作区预热',kind='video',created_at=now.timestamp(),account='A',
                  status='failed',error='90 秒内没有取得 Muse 送达结果。',mv_activity={'status':'正在预热'}),
             dict(id='declined',prompt='测试原文回显',kind='video',created_at=now.timestamp()-5,account='A',
@@ -176,6 +183,24 @@ def run(root, capture=None):
             assert '已核实尺寸' in p.inner_text('.mc-summary')
             p.keyboard.press('Escape')
         p.set_viewport_size(dict(width=1440,height=826))
+        error=p.locator('.mc-task').filter(has_text='官页生成错误')
+        assert error.get_attribute('data-state')=='错误' and error.locator('.mc-task-icon.failed').count()==1
+        assert '保留结尾' in error.get_attribute('title')
+        error.click()
+        assert p.inner_text('.mc-detail-head small.bad')=='错误'
+        assert p.locator('.mc-steps>button').count()==2
+        assert p.inner_text('.mc-summary h2')=='素材生成失败'
+        assert 'original_error' in p.inner_text('.mc-summary')
+        assert p.locator('.mc-detail').evaluate('e=>[e.offsetWidth,e.offsetHeight]')==[960,700]
+        assert p.locator('.mc-steps>button').first.evaluate("e=>getComputedStyle(e).padding")=='8px 16px 8px 8px'
+        assert p.locator('.mc-summary code').evaluate("e=>getComputedStyle(e).fontSize")=='15px'
+        p.keyboard.press('Escape')
+        scheduled=p.locator('.mc-task').filter(has_text='每周提醒')
+        assert scheduled.get_attribute('data-state')=='已定时' and not scheduled.locator('.active').count()
+        scheduled.click()
+        assert '每周一 10:00' in p.inner_text('.mc-detail') and '运行记录' in p.inner_text('.mc-detail')
+        assert not p.locator('.mc-steps').count()
+        p.keyboard.press('Escape')
         p.locator('.mc-task').filter(has_text='测试工作区预热').click()
         assert '工作台已创建任务' in p.inner_text('.mc-summary')
         p.keyboard.press('Escape')

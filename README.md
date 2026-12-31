@@ -17,9 +17,13 @@
 > **适用环境**　Windows 10 / 11 x64 · Python 3.12 · Chrome 或 Edge<br>
 > **使用成本**　工作台源码免费开放。生成在 Muse 云端完成，需要自己的可用账号，受账号额度和服务规则约束。本项目为非官方客户端。
 
-> **开发者必读、必遵守**　[原生一致性铁律](AGENTS.md) 是本项目开发和升级的首要原则。所有贡献都须核对官方原页的内容与交互，保留原文、真实控件和消息归属。
+> **开发者必读、必遵守**　[原生一致性最高指导方针](MUSE_NATIVE_CONSISTENCY.md) · [项目执行入口](AGENTS.md)
 >
-> [开发计划](docs/NATIVE_PLAN.md) · [验收标准](docs/NATIVE_ACCEPTANCE.md) · [2.5.0 核验报告](docs/NATIVE_RESULTS.md)
+> **一致性原则：始终保持本软件与官方原生Muse两者在功能实现上的一致性、数据内容的一致性、交互方式的一致性、界面控件的一致性和版面样式的一致性。**
+>
+> 每一次（包括本次）执行开发任务或优化任务时都要始终贯彻这一原则。
+>
+> [开发计划](docs/NATIVE_PLAN.md) · [验收标准](docs/NATIVE_ACCEPTANCE.md) · [2.5.0 核验报告](docs/NATIVE_RESULTS.md) · [全记录复核](docs/NATIVE_REVIEW.md)
 
 ## 一套源码，两种启动方式
 

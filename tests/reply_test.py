@@ -582,6 +582,34 @@ with tempfile.TemporaryDirectory() as tmp:
         page.locator('header').evaluate("h=>h.innerText='已屏蔽'")
         assert sample('用新图重新生成视频')['task_state']=='已屏蔽'
         assert r['task_state']=='已完成' and 'integrity_check_failed' in r['detail']['body'] and '500' in r['detail']['body'],r
+        for state in ('错误','Error'):
+            page.locator('header').evaluate('(h,t)=>h.innerText=t',state)
+            info=sample('用新图重新生成视频')
+            assert info.get('task_state')==state and info['steps']==['生成单视频素材失败'],info
+        page.set_content('<div role="dialog"><header>已定时</header><h2>每周提醒</h2>'
+                         '<p>每周一</p><button role="switch" aria-checked="true"></button>'
+                         '<button onclick="window.ran=true">立即运行</button></div>')
+        assert 'task_state' not in sample('其他任务')
+        scheduled=sample('每周提醒')
+        assert scheduled['task_state']=='已定时' and scheduled['schedule']['enabled'] is True
+        assert '每周一' in scheduled['schedule']['body'] and not page.evaluate('window.ran')
+        assert not scheduled.get('steps')
+        # A virtualized user send still separates turns even without a child bubble.
+        page.set_content('<main data-hatch-chat-column>'
+            '<div data-message-author-role="user">已发送</div>'
+            '<div data-message-author-role="assistant">第一条</div>'
+            '<div data-message-item data-message-role="user" data-message-id="placeholder"></div>'
+            '<div data-message-author-role="assistant">后续回复<button role="radio">选项</button></div></main>')
+        assert page.evaluate(rs.REPLY_SNAPSHOT+'(["已发送"])') is None
+        assert page.evaluate(rs.LAST_USER) is None
+        from delivery import RECEIPTS
+        receipt=page.evaluate(RECEIPTS+'(["已发送"])')[0]
+        assert receipt['later'] and receipt['reply']=='第一条' and 'question' not in receipt
+        page.locator('[data-message-item]').evaluate("""e=>e.innerHTML='<div data-message-author-role="user">新消息</div>'""")
+        assert page.evaluate(rs.REPLY_SNAPSHOT+'(["已发送","新消息"])')['texts']==['第一条','后续回复']
+        assert page.evaluate(rs.LAST_USER)=={'text':'新消息'}
+        page.locator('[data-message-item]').evaluate("e=>e.setAttribute('aria-hidden','true')")
+        assert page.evaluate(rs.LAST_USER)=={'text':'已发送'}
         browser.close()
     # Run the native stream generator against a missing receipt and a later,
     # unrelated reply. No synthetic reply and no second upstream submission.
