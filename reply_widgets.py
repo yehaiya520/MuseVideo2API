@@ -41,7 +41,24 @@ const parts = [...document.querySelectorAll('div.hatch-chat-groupable-bubble[cla
     !uploads.some(u=>u.contains(e)) && !e.closest(outside+',[class*=chat-user-bubble]') &&
     !e.closest('[class~="group/msg"]')?.querySelector('[class*=chat-user-bubble],[data-message-author-role=user]'));
 """.replace('__GROUPS__',FILE_GROUPS).replace('__USERS__',TURN_USERS)
-INSPECT = '(()=>{' + SCAN + r"""
+# Keep the label and state together, including equal labels on different
+# questions. Only project reply controls, never generic toolbars or links.
+CHOICE_GROUP = r"""
+function choiceGroup(el){
+  const selector='button,[role=button],[role=radio],[data-testid*="quick-reply"],[data-testid*="suggestion"]';
+  const buttons=[...el.querySelectorAll(selector)].filter(b=>
+    !b.querySelector(selector)&&!b.closest('pre,code,a,form,[role=toolbar],[hidden],[aria-hidden=true],[data-pel-click="text_with_button_click"]')&&
+    b.getClientRects().length&&getComputedStyle(b).visibility==='visible'&&b.innerText?.trim());
+  if(!buttons.length)return null;
+  const group={options:buttons.map(b=>b.innerText.trim())};
+  const disabled=buttons.map(b=>!!b.closest('[aria-disabled=true],[disabled],[inert]'));
+  if(disabled.some(Boolean))group.disabled=disabled;
+  const chosen=buttons.findIndex(b=>b.matches('[aria-checked=true],[aria-pressed=true],[aria-selected=true]'));
+  if(chosen>=0)group.chosen=chosen;
+  return group
+}
+"""
+INSPECT = '(()=>{' + SCAN + CHOICE_GROUP + r"""
 const result=[];
 let fileIndex=0;
 for(const [index,el] of parts.entries()){
@@ -61,10 +78,10 @@ for(const [index,el] of parts.entries()){
   }else if(el.dataset.testid?.endsWith('presentation-audio')){
     result.push({kind:'audio',index});
   }else{
-    const options=[...el.querySelectorAll('button,[role="button"],[role=radio],[data-testid*="quick-reply"],[data-testid*="suggestion"]')]
-      .filter(b=>b.getClientRects().length&&!b.closest('pre,code,a,[data-pel-click="text_with_button_click"],[aria-disabled=true],[disabled],[inert],[aria-checked=true],[aria-pressed=true]'))
-      .map(b=>b.innerText.trim()).filter(t=>t&&t.length<=250);
-    if(options.length&&(users.at(-1).compareDocumentPosition(el)&4))result.push({kind:'choices',options:[...new Set(options)].slice(0,12)});
+    const group=choiceGroup(el);
+    // Legacy clients can only answer the last question. All earlier
+    // groups travel as anchored layout.controls in the native protocol.
+    if(group&&(users.at(-1).compareDocumentPosition(el)&4))result.push({kind:'choices',...group});
     const bold=[...el.querySelectorAll('strong,b,h1,h2,h3,[class*=font-bold],[class*=font-semibold]')]
       .filter(b=>!b.closest('button,pre,code')).map(b=>b.innerText?.trim()).filter(t=>t&&t.length<=240);
     if(bold.length)result.push({kind:'format',bold:bold.slice(0,60)});
@@ -328,7 +345,7 @@ def collect(engine, stop_event, prompt='', keys=None):
 
 # Read the worker's currently visible status. Match a new task by time and
 # prompt before opening details, never import a neighbouring account's history.
-STATUS = r"""((prompt,started,open,title,seen,canOpen)=>{
+STATUS = r"""((prompt,started,open,title,seen,canOpen,reading)=>{
  const surface=document.querySelector('[data-testid=hatch-status-panel-sliding-surface]');
  const visible=n=>n.getClientRects().length&&getComputedStyle(n).visibility!=='hidden'&&
    !n.closest('[hidden],[aria-hidden=true],aside nav,[role=dialog],.hatch-chat-groupable-bubble');
@@ -417,6 +434,7 @@ STATUS = r"""((prompt,started,open,title,seen,canOpen)=>{
        const line=body.split('\n')[0];
        if(heading&&compact(line.replace(/\*\*|\x60/g,''))===compact(heading))body=body.slice(line.length).trim();
        const media=[];
+       const videoPane=/视频|video|\.(mp4|mov|webm)\b/i.test(label+' '+body);
        for(const el of pane.querySelectorAll('img,video,audio')){
          if(!el.getClientRects().length||getComputedStyle(el).visibility==='hidden'||el.closest('[aria-hidden=true],[hidden]'))continue;
          const src=el.currentSrc||el.src||el.querySelector('source')?.src;
@@ -424,8 +442,8 @@ STATUS = r"""((prompt,started,open,title,seen,canOpen)=>{
          const kind=el.tagName==='IMG'?'image':el.tagName.toLowerCase();
          if(kind==='image'&&el.naturalWidth&&el.naturalWidth<60&&el.naturalHeight<60)continue;
          const box=el.closest('button,[role=button]');
-         const poster=kind==='image'&&!!box&&!!(box.querySelector('svg,[data-testid*=play]')||/播放|play/i.test(box.ariaLabel||''))&&
-           /视频|video|\.(mp4|mov|webm)\b/i.test(label+' '+body);
+         const poster=kind==='image'&&!!box&&videoPane&&
+           !!(box.querySelector('svg,[data-testid*=play]')||/播放|play/i.test(box.ariaLabel||''));
          media.push({kind,src,poster,name:(el.alt||'').slice(0,160)});
          if(media.length>=24)break
        }
@@ -433,16 +451,46 @@ STATUS = r"""((prompt,started,open,title,seen,canOpen)=>{
          out.detail={index,label,body:body.slice(0,32000)};
          if(heading&&heading!==label&&heading.length<=540)out.detail.heading=heading;
          if(media.length)out.detail._media=media;
-         // Let lazy media mount, but never wait indefinitely for a missing asset.
-         const hold=started+'-'+index+'-'+label+'-'+Number(media.length>0);
-         if(selected.b.dataset.mvHeld!==hold&&(media.length||seen[index]!==label&&
+         // A named Muse play button initially contains only a poster.
+         // Only activate inline playback for the exact file in this step.
+         // Never click a link, approval, or an unrelated result in a summary.
+         const videoStep=videoPane&&!summary&&/\.(mp4|webm|mov)\b/i.test(body)&&/生成|制作|拼接|合成|导出|视频|video|render|export/i.test(label);
+         const ticket=JSON.stringify([started,index,label]);
+         const row=selected.b;
+         if(videoStep&&!media.some(m=>m.kind==='video')){
+           if(row.dataset.mvWait!==ticket){
+             row.dataset.mvWait=ticket;row.dataset.mvUntil=String(Date.now()+2400)
+           }
+           const inline=[...pane.querySelectorAll('button.hatch-chat-groupable-bubble[aria-label]')].find(b=>{
+             const name=b.ariaLabel.match(/^(?:播放视频|play video)\s*([^\r\n/\\]+\.(?:mp4|webm|mov))$/i)?.[1];
+             return name&&body.includes(name)&&b.querySelector('img')&&b.getClientRects().length&&
+               !b.closest('a,form,[hidden],[aria-hidden=true],[inert],[aria-disabled=true]')&&!b.disabled
+           });
+           if(inline&&row.dataset.mvPlay!==ticket){
+             row.dataset.mvPlay=ticket;row.dataset.mvUntil=String(Date.now()+18000);
+             const mute=()=>{for(const v of pane.querySelectorAll('video')){v.muted=true;v.pause()}};
+             const observer=new MutationObserver(mute);
+             observer.observe(pane,{childList:true,subtree:true});
+             setTimeout(()=>observer.disconnect(),18000);
+             inline.click();mute()
+           }
+           if(Date.now()<Number(row.dataset.mvUntil)){
+             out._pending=true;out._waitingVideo=row.dataset.mvPlay===ticket;return out
+           }
+         }
+         const hold=ticket+'-'+Number(media.length>0);
+         if(row.dataset.mvHeld!==hold&&(media.length||seen[index]!==label&&
             (summary||/关键帧|\.(jpg|png|wav|mp4)\b/.test(label)))){
-           selected.b.dataset.mvHeld=hold;out._pending=true;return out
+           row.dataset.mvHeld=hold;out._pending=true;return out
+         }
+         if(media.some(m=>m.kind==='video')&&(reading===index||row.dataset.mvVideo!==ticket)){
+           row.dataset.mvVideo=ticket;
+           out._pending=true;return out
          }
          seen[index]=label
        }
      }
-     const priority=s=>/失败|未通过|被拒|拦截|error|fail|reject|blocked/i.test(s)?-1:/^(已完成|摘要|Done|Completed|Summary)$/i.test(s)?0:/\.(jpg|png|mp4|wav)\b|生成.*视频|关键帧|转录/i.test(s)?1:2;
+     const priority=s=>/失败|未通过|被拒|拦截|error|fail|reject|blocked/i.test(s)?-1:/^(已完成|摘要|Done|Completed|Summary)$/i.test(s)?0:/\.(jpg|png|mp4|wav)\b|生成.*视频|generat.*video|关键帧|转录/i.test(s)?1:2;
      const next=rows.filter(({b,label,index})=>b.getBoundingClientRect().left<pane.getBoundingClientRect().left&&
         !b.disabled&&!b.querySelector('a,input')&&!/^(已开始|正在生成[…\.]*|Started|Generating\.*)$/i.test(label)&&
         seen[index]!==label&&b.dataset.mvTried!==started+label).sort((a,b)=>priority(a.label)-priority(b.label))[0];
@@ -543,6 +591,27 @@ TASK_BYTES = r"""(async(items,limit,reply)=>{
 })""".replace('__REPLY_IMAGES__',json.dumps(IMAGE_SELECTOR))
 
 
+# Do not put an entire movie in one CDP frame (or in a chat event).
+# Range reads use only a blob mounted in the matched official dialog.
+TASK_VIDEO = r"""(async(src,offset,limit)=>{
+ const url=new URL(src,location.href);
+ if(url.protocol!=='blob:'||url.origin!==location.origin)return null;
+ const v=[...document.querySelectorAll('[role=dialog] video,dialog[open] video')]
+   .find(v=>v.getClientRects().length&&(v.currentSrc||v.src||v.querySelector('source')?.src)===src);
+ if(!v)return null;
+ const end=offset+2097152-1;
+ const res=await fetch(src,{headers:{Range:'bytes='+offset+'-'+end}});
+ const range=res.headers.get('Content-Range')?.match(/^bytes (\d+)-(\d+)\/(\d+)$/);
+ if(!range||res.status!==206||Number(range[1])!==offset||Number(range[2])>end||Number(range[3])>limit)return null;
+ const blob=await res.blob();
+ if(!blob.size||blob.size!==Number(range[2])-offset+1)return null;
+ const data=await new Promise((ok,no)=>{
+   const reader=new FileReader();reader.onload=()=>ok(reader.result.split(',')[1]);reader.onerror=no;reader.readAsDataURL(blob)
+ });
+ return [Number(range[3]),data]
+})"""
+
+
 def task_extension(data,kind):
     if kind=='image':
         if data.startswith(b'\x89PNG\r\n\x1a\n'):return 'png'
@@ -568,6 +637,52 @@ class TaskMedia:
         self.attempts={}
         self.files={}
         self.remaining=72*1024*1024
+        self.video_remaining=384*1024*1024
+        self.transfer=None
+        self.loading=False
+        self.reading=None
+
+    def video_chunk(self,engine,src,key):
+        import hashlib
+        import secrets
+        if self.transfer is None or self.transfer[0]!=key:
+            self.transfer=(key,bytearray(),None)
+        _,data,total=self.transfer
+        limit=min(96*1024*1024,self.video_remaining)
+        try:
+            size,part=engine.page.js(TASK_VIDEO+'(...'+json.dumps([src,len(data),limit])+')',
+                                     await_promise=True,timeout=3)
+            if not 0<size<=limit or total not in (None,size) or len(part)>2800000:raise ValueError()
+            chunk=base64.b64decode(part,validate=True)
+            if not chunk or len(data)+len(chunk)>size:raise ValueError()
+            data.extend(chunk)
+            if len(data)<size:
+                self.transfer=(key,data,size)
+                return
+            ext=task_extension(data,'video')
+            digest=('video',hashlib.sha256(data).digest())
+            if digest not in self.files:
+                folder=Path(engine.cfg.media_dir)/'task-previews'
+                folder.mkdir(exist_ok=True)
+                if folder.is_symlink() or getattr(folder,'is_junction',lambda:False)():raise ValueError()
+                if not self.files:self.prune(folder,getattr(engine.cfg,'media_retention_days',0))
+                path=folder/(secrets.token_hex(20)+'.'+ext)
+                with path.open('xb') as out:
+                    try:
+                        if out.write(data)!=size:raise OSError()
+                        out.flush()
+                    except OSError:
+                        out.close()
+                        path.unlink(missing_ok=True)
+                        raise
+                self.files[digest]=dict(url='/studio-task-media/'+path.name,kind='video',bytes=size)
+                self.video_remaining-=size
+            self.sources[key]=self.files[digest]
+        except Exception:
+            self.attempts[key]=self.attempts.get(key,0)+1
+            # Retry the same offset once. Never publish a partial transfer.
+            if self.attempts[key]<2:return
+        self.transfer=None
 
     def from_reply(self,engine,keys):
         if not keys or not keys[0]:return []
@@ -584,6 +699,7 @@ class TaskMedia:
         import secrets
         pending=[]
         requested=set()
+        self.loading=False
         for i,item in enumerate(items):
             src=item['src']
             if len(src)>2_000_000:continue
@@ -591,6 +707,12 @@ class TaskMedia:
             if (key not in requested and not self.sources.get(key) and self.attempts.get(key,0)<2
                     and (key in self.sources or len(self.sources)<96)):
                 requested.add(key)
+                if item['kind']=='video' and src.startswith('blob:') and not reply:
+                    if not self.loading:
+                        self.sources[key]=None
+                        self.video_chunk(engine,src,key)
+                    if not self.sources.get(key) and self.attempts.get(key,0)<2:self.loading=True
+                    continue
                 pending.append((i,src))
                 self.attempts[key]=self.attempts.get(key,0)+1
                 self.sources[key]=None
@@ -677,6 +799,7 @@ class Monitor:
         self.last={}
         self.details={}
         self.pending=False
+        self.waiting_video=False
         self.media=TaskMedia()
         self.history=[]
         self.revisit=0
@@ -689,8 +812,9 @@ class Monitor:
         end=time.monotonic()+2.4
         change=self.sample(final=True) or {}
         if not self.open:return change
-        for _ in range(16):
-            if time.monotonic()>=end:break
+        for _ in range(64):
+            now=time.monotonic()
+            if now>=end and (not self.waiting_video and self.media.reading is None or now>=end+22):break
             if stop:
                 if stop.wait(.125):break
             else:time.sleep(.125)
@@ -713,6 +837,9 @@ class Monitor:
         old={key:self.details[i] for i,key in enumerate(keys(self.last.get('steps',[])))
              if i in self.details and self.details[i]['label']==key[0][1]}
         self.details={i:dict(old[key],index=i) for i,key in enumerate(keys(steps)) if key in old}
+        if self.media.reading is not None:
+            self.media.reading=next((i for i,key in enumerate(keys(steps))
+                                     if key in old and old[key]['index']==self.media.reading),None)
 
     def sample(self, final=False):
         now=time.monotonic()
@@ -725,8 +852,8 @@ class Monitor:
                 return
             query='\n'.join([self.prompt,*self.supplements])
             args=json.dumps([query,self.started,self.open,self.last.get('title',''),
-                             {i:v['label'] for i,v in self.details.items()},
-                             ('resume' if self.last.get('title') else False) if final else now>=self.revisit])
+                             {i:v['label'] for i,v in self.details.items() if i!=self.media.reading},
+                             ('resume' if self.last.get('title') else False) if final else now>=self.revisit,self.media.reading])
             info=page.js(STATUS+'(...'+args+')',timeout=3)
             if not isinstance(info,dict):
                 return
@@ -741,6 +868,8 @@ class Monitor:
                         info['history']=self.history
                         info['reset']=True
                     self.details.clear()
+                    self.media.reading=None
+                    self.media.transfer=None
                     self.last.pop('task_state',None)
                     self.last.pop('steps',None)
                     self.last.pop('details',None)
@@ -748,17 +877,27 @@ class Monitor:
                 self.last_change=now
                 self.next=now+.45
             self.pending=info.pop('_pending',False)
+            self.waiting_video=info.pop('_waitingVideo',False)
             if info.get('steps') and self.last.get('steps')!=info['steps']:
                 self.align(info['steps'])
                 info['details']=list(self.details.values())
             detail=info.pop('detail',None)
             if detail:
                 sources=detail.pop('_media',[])
+                if not sources:self.media.reading=None
                 if sources:
                     assets=self.media.read(self.engine,sources)
+                    self.media.reading=detail['index'] if self.media.loading else None
+                    if self.media.loading:self.next=now+.1
                     if assets:detail['assets']=assets
                 index=detail['index']
                 prev=self.details.get(index)
+                # Inline playback adds an accessibility duration after the
+                # official description. Do not overwrite it with player UI.
+                if prev and prev['label']==detail['label'] and prev.get('body') and detail.get('body','').startswith(prev['body']):
+                    extra=detail['body'][len(prev['body']):].strip()
+                    if re.fullmatch(r'(视频时长|Video duration)\s*[:：]\s*[\d:]+',extra,re.I):
+                        detail['body']=prev['body']
                 if prev and prev['label']==detail['label'] and prev.get('assets') and not detail.get('assets'):
                     detail['assets']=prev['assets']
                 if not detail.get('body') and prev:detail['body']=prev.get('body','')
@@ -782,7 +921,7 @@ class Monitor:
             if self.open and not final:
                 if 'steps' in fresh or 'details' in fresh:
                     self.last_change=now
-                elif now-self.last_change>2.5:
+                elif not self.pending and now-self.last_change>2.5:
                     # Don't leave a modal between the generation worker and the result viewer.
                     self.finish(False)
                     self.revisit=now+6

@@ -15,7 +15,7 @@ from contextvars import ContextVar
 import time
 from fastapi import Depends, HTTPException
 from pydantic import BaseModel, Field
-from reply_widgets import collect, Monitor, TURN_USERS, USER_SELECTORS
+from reply_widgets import collect, Monitor, TURN_USERS, USER_SELECTORS, CHOICE_GROUP
 from delivery import FILE_GROUPS, Receipt, message_key, read_receipts
 
 # Work only on the text of the assistant bubble. Do not mutate the live page,
@@ -790,14 +790,19 @@ REPLY_SNAPSHOT = (r"""((keys,moodsOnly=false)=>{
    }
    return result
  }
- const texts=[],styles=[],choices=[],corners=[],linkCards=[],nodes=[],seen={image:[],video:[]};
+ __CHOICE__
+ const texts=[],styles=[],choices=[],controls=[],corners=[],linkCards=[],nodes=[],seen={image:[],video:[]};
  function entry(el,kind,index){
    nodes.push({el,kind,index})
  }
  users.slice(1).forEach((el,i)=>entry(el,'follow',i));
  for(const el of bubbles){
-   const text=bodyText(el);
-   if(text){
+   const text=bodyText(el),group=choiceGroup(el);
+   if(group){
+     choices.push(texts.length);
+     controls.push({target:texts.length,...group})
+   }
+   if(text||group){
      entry(el,'text',texts.length);
      texts.push(text);styles.push(marks(el,text));
      let card=null;
@@ -818,10 +823,6 @@ REPLY_SNAPSHOT = (r"""((keys,moodsOnly=false)=>{
      const compact=v=>/^(?:min\()?6px\b/.test(v);
      corners.push([compact(css.borderTopLeftRadius),compact(css.borderBottomLeftRadius)])
    }
-   if((users.at(-1).compareDocumentPosition(el)&4)&&
-      [...el.querySelectorAll('button,[role=button],[role=radio],[data-testid*="quick-reply"],[data-testid*="suggestion"]')]
-      .some(n=>owned(n)&&!n.closest('pre,code,a,[data-pel-click="text_with_button_click"],[disabled],[aria-disabled=true],[inert],[aria-checked=true],[aria-pressed=true]')&&n.innerText.trim()))
-     choices.push(text?texts.length-1:-1);
    if(el.matches('[role=button]')&&el.querySelector('img')&&/(空间|Space)$/i.test(el.innerText.trim()))
      entry(el,'space',null)
  }
@@ -844,15 +845,13 @@ REPLY_SNAPSHOT = (r"""((keys,moodsOnly=false)=>{
  }
  nodes.sort((a,b)=>a.el===b.el?0:(a.el.compareDocumentPosition(b.el)&4)?-1:1);
  const order=nodes.map(n=>[n.kind,n.index]);
- const layout={styles,order,choices,corners};
+ const layout={styles,order,choices,controls,corners};
  if(linkCards.some(Boolean))layout.cards=linkCards;
  const signature=selector=>[...document.querySelectorAll(selector)].filter(owned).map(n=>n.currentSrc||n.src||
     [n.dataset.testid,n.innerText,n.disabled,n.ariaDisabled,n.querySelector('[data-testid^="hatch-chat-file-card-"]')?.dataset.testid]);
- const controls=bubbles.flatMap(b=>[...b.querySelectorAll('button,[role=button],[role=radio],[data-testid*="quick-reply"],[data-testid*="suggestion"]')]
-    .filter(n=>owned(n)&&!n.closest('pre,code,a,[data-pel-click="text_with_button_click"],[disabled],[aria-disabled=true]')&&n.innerText?.trim()).map(n=>n.innerText.trim()));
  return {...binding,texts,layout,videoKeys:seen.video.map(v=>({src:v.src,poster:v.cover})),moods:reactions,images:signature('[data-testid^="hatch-chat-attachment-presentation-image"] img,img[data-testid^="hatch-chat-attachment-presentation-image"]'),
          widgets:signature('[data-testid^="hatch-chat-attachment-presentation-file"],[data-testid^="hatch-chat-attachment-presentation-audio"],[class*=hatch-agent-bubble-bg][role=button]:has(img)').concat(controls)};
-})""".replace('__USERS__',TURN_USERS).replace('__BODY__',CLEAN.split('var nonEmpty')[0]))
+})""".replace('__USERS__',TURN_USERS).replace('__CHOICE__',CHOICE_GROUP).replace('__BODY__',CLEAN.split('var nonEmpty')[0]))
 
 
 def reply_snapshot(page,keys,*,moods_only=False):
@@ -1026,6 +1025,8 @@ class Inbox:
         task=self.turn.monitor.last
         if task.get('task_state') and task.get('title'):
             fields['task']={k:task[k] for k in ('title','task_state','description','steps') if k in task}
+            previews=[step for step in task.get('details',[]) if step.get('assets')]
+            if previews:fields['task']['details']=previews
         try:
             remember_delivery(self.turn.engine.cfg.media_dir,self.delivery,self.files,self.thread,**fields)
         except OSError:
@@ -1091,7 +1092,7 @@ class Inbox:
             finally:
                 turn.monitor.finish(False)
         self.snapshot=snapshot
-        if change and self.delivery and (self.files or self.detached):
+        if change and self.delivery and (self.files or self.detached or (self.layout or {}).get("controls")):
             self.checkpoint()
         if change:
             with self.lock:
@@ -1125,7 +1126,8 @@ def native_events(turn,prompt,stop):
     steady=None
     previous=None
     reminder=time.monotonic()+60
-    check_media=time.monotonic()+1
+    check_media=check_text=0
+    snapshot=None
     structure=None
     posted=0
     turn.channel.native_live=True
@@ -1147,7 +1149,9 @@ def native_events(turn,prompt,stop):
         # uploads publish only the snapshot scoped to the ordered sends.
         sends=[turn.key,*(turn.posted if isinstance(turn.posted,list) else ())]
         scoped=any(isinstance(k,dict) and 'attachment' in k for k in sends)
-        if scoped or current==turn.base:
+        # Once anchored, never feed a global tail back into Turn.update.
+        # It may lag the DOM, omit formatting or refer to another bubble.
+        if scoped or structure is not None or current==turn.base:
             turn.snapshot=''
         if current!=previous or turn.native_busy:
             steady=None
@@ -1162,11 +1166,11 @@ def native_events(turn,prompt,stop):
         # A reaction belongs to the user's message. It can arrive before
         # the reply and must never count as a completed text or media reply.
         waiting=not turn.native_busy and not (turn.out or turn.snapshot=='\u2063')
-        if now>=check_media or (isinstance(turn.posted,list) and len(turn.posted)!=posted):
+        if now>=check_text or changed or (isinstance(turn.posted,list) and len(turn.posted)!=posted):
             posted=len(turn.posted) if isinstance(turn.posted,list) else 0
-            check_media=now+(.5 if scoped else 1 if waiting else 1.5)
+            check_text=now+.5
             try:
-                snapshot=reply_snapshot(turn.engine.page,sends,moods_only=not scoped and not waiting and not turn.out and not posted)
+                snapshot=reply_snapshot(turn.engine.page,sends)
             except Exception:
                 snapshot=None
             if snapshot and turn.thread_id and snapshot.get('thread',turn.thread_id)!=turn.thread_id:
@@ -1175,34 +1179,34 @@ def native_events(turn,prompt,stop):
                 if snapshot.get('thread') and not turn.thread_id:
                     turn.thread_id=snapshot['thread']
                     yield Activity(turn.engine,thread=turn.thread_id)
-                # Preserve real bubble boundaries while the user can still
-                # interrupt. Only reconcile a probe ending in the current reply.
+                # TURN_USERS has verified the entire sequence, including
+                # edits/follow-ups. Do not wait for the global poll's last
+                # text/count to agree or for the task to finish.
                 texts=snapshot.get('texts')
-                if texts and snapshot.get('layout') and (scoped or turn.out):
+                if texts and snapshot.get('layout'):
+                    layout=turn.videos.layout(snapshot,turn.channel.posted_keys)
                     full='\n\n'.join(texts)
-                    if scoped and full!=turn.out:
-                        old=turn.out
-                        turn.out=full
-                        turn.current=texts[-1]
+                    old=turn.out
+                    turn.current=texts[-1]
+                    turn.prefix=full[:len(full)-len(turn.current)]
+                    turn.count=turn.observed
+                    turn.out=full
+                    if full!=old:
                         steady=None
                         yield Revision(full[len(old):] if full.startswith(old) else suffix(old,full),full)
-                    elif full!=turn.out and texts[-1]==turn.current and len(texts)>1:
-                        turn.prefix=full[:-len(turn.current)]
-                        turn.out=full
-                        yield Revision('',full)
-                    if full==turn.out:
-                        layout=turn.videos.layout(snapshot,turn.channel.posted_keys)
-                        if structure!=(texts,layout):
-                            structure=(texts,layout)
-                            yield Activity(turn.engine,bubbles=texts,layout=layout)
+                    if structure!=(texts,layout):
+                        structure=(texts,layout)
+                        yield Activity(turn.engine,bubbles=texts,layout=layout)
                 moods=message_moods(snapshot,turn.channel.posted_keys)
                 if moods!=turn.moods:
                     turn.moods=moods
                     yield Activity(turn.engine,moods=moods)
-            # Muse posts clips during tools and text streaming, sometimes
-            # without a mounted Stop button. Continue to probe in both cases.
+        # Media polling is independent of text snapshots. A new text
+        # reply still gets the normal quiet interval before passive reads.
+        if now>=check_media:
+            check_media=now+(.5 if scoped else 1 if waiting else 1.5)
             cards=chat_cards(turn)
-            if waiting:
+            if waiting and not turn.out:
                 reply=any((snapshot or {}).get(k) for k in ('texts','images','widgets'))
                 if (reply or cards) and turn.channel.seal_if_empty():return
             elif cards:
@@ -1331,7 +1335,7 @@ def chat_scheduler(api, inboxes=None):
                         if delivery_id and listener.account==aid and listener.thread:
                             listener.delivery=LateReceipt(account=aid,delivery_id=delivery_id)
                             listener.files=files
-                            if files or stop.is_set() and listener.snapshot:listener.checkpoint()
+                            if files or (listener.layout or {}).get("controls") or stop.is_set() and listener.snapshot:listener.checkpoint()
                         with inbox_lock:
                             for other in inboxes.values():
                                 # A different thread can still deliver a late file.

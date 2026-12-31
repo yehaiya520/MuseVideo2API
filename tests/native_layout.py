@@ -21,12 +21,104 @@ def markup():
         +reply('<p>一次</p><ol start="3"><li>标题</li><li><code>abc.doc</code></li></ol><blockquote>引用</blockquote>')
         +'<div data-testid="hatch-chat-attachment-presentation-video"><video src="/1.mp4"></video></div>'
         +reply('<pre><code>&lt;img onerror=attack&gt;\n  a = 1</code></pre>'))
+def test_open_stream(browser,live):
+    p=browser.new_page(viewport=dict(width=1180,height=850))
+    p.set_default_timeout(5000)
+    errors=[]
+    p.on('pageerror',lambda e:errors.append(str(e)))
+    def serve(route):
+        path=urlsplit(route.request.url).path
+        if path.startswith('/studio/'):
+            file=root/'public'/(path.split('/')[-1] or 'index.html')
+            if file.is_file():return route.fulfill(path=str(file))
+        return route.fulfill(json=dict(media=[],tasks=[],accounts=[],paths={},config={}))
+    p.route('**/*',serve)
+    p.add_init_script(r"""
+        const real=window.fetch;
+        window.sends=[];
+        window.fetch=(url,opts)=>{
+          const path=new URL(url,location.href).pathname;
+          if(path==='/studio-chat/turn'){
+            const body=new ReadableStream({start(c){
+              const put=t=>c.enqueue(new TextEncoder().encode('data: '+t+'\n\n'));
+              window.pushReply=a=>put(JSON.stringify({choices:[{delta:a}]}));
+              window.doneReply=()=>{put('[DONE]');c.close()}
+            }});
+            return Promise.resolve(new Response(body,{headers:{'Content-Type':'text/event-stream'}}))
+          }
+          if(path.endsWith('/continue')){
+            window.sends.push([path,JSON.parse(opts.body)]);
+            return Promise.resolve(Response.json({ok:true}))
+          }
+          return real(url,opts)
+        }
+    """)
+    p.goto('http://127.0.0.1:18610/studio/')
+    p.click('[data-t=chat]')
+    p.wait_for_selector('.mc [data-act=send]:enabled')
+    p.fill('.mc textarea','先发')
+    p.press('.mc textarea','Enter')
+    p.wait_for_function("typeof window.pushReply==='function'")
+    p.evaluate("pushReply({content:'任务',mv_activity:{account:'demo',channel:'live'}})")
+    p.wait_for_selector('.mc-row:not(.mine) .mc-text')
+    info=dict(layout=live['layout'],bubbles=live['texts'],account='demo')
+    p.evaluate("a=>pushReply({mv_activity:a})",info)
+    p.wait_for_selector('.mc-choices button')
+    assert p.locator('.mc-native-item').count()==6
+    assert p.locator('.mc-native code').inner_text()=='id-7'
+    assert p.locator('.mc-native .mc-choices button').last.is_disabled()
+    p.fill('.mc textarea','未提交的草稿')
+    p.locator('.mc-native .mc-choices button').first.press('Enter')
+    p.wait_for_function('sends.length===1')
+    p.evaluate("a=>pushReply({mv_activity:a})",info)
+    p.wait_for_selector('.mc-native .mc-choices button[aria-pressed=true]:disabled')
+    assert p.locator('.mc textarea').input_value()=='未提交的草稿'
+    path,msg=p.evaluate('sends[0]')
+    assert path=='/studio-chat/live/continue' and msg['text']=='甲' and 'files' not in msg
+    p.evaluate("doneReply()")
+    p.wait_for_selector('.mc-row:last-child .mc-actions')
+    assert p.locator('.mc-native .mc-choices').count()==1
+    assert p.evaluate("sends.length")==1 and not errors,errors
+    p.close()
+
+
 def test(pw):
     browser=pw.chromium.launch(channel='msedge',headless=True)
     page=browser.new_page()
     class Page:
         def js(self,s,**kwargs):return page.evaluate(s)
     owner=SimpleNamespace(page=Page(),current_acc_id='demo')
+    # Exercise a real browser blob larger than the legacy 24 MiB
+    # batch. The named poster is the only playback action we can activate.
+    with tempfile.TemporaryDirectory() as folder:
+        page.route('https://local.test/**',lambda r:r.fulfill(body='<html></html>',content_type='text/html'))
+        page.goto('https://local.test/')
+        page.set_content("""<div role=dialog><h1>素材任务</h1><div style="display:flex">
+           <div><button class="items-start" aria-selected="true">生成视频</button></div>
+           <section style="width:500px"><h2>生成视频</h2><p>文件 <code>take.mp4</code></p>
+           <button class="hatch-chat-groupable-bubble" aria-label="播放视频other.mp4"><img></button>
+           <button class="hatch-chat-groupable-bubble" aria-label="播放视频take.mp4"><img></button></section></div></div>""")
+        page.evaluate("""()=>{
+          window.hits=[];
+          document.querySelectorAll('section button').forEach((b,i)=>b.onclick=()=>{
+            hits.push(i);
+            const v=document.createElement('video');
+            v.src=URL.createObjectURL(new Blob(['0000ftyp',new Uint8Array(25*1024*1024)],{type:'video/mp4'}));
+            b.replaceWith(v)
+          })
+        }""")
+        monitor=rw.Monitor(SimpleNamespace(page=Page(),cfg=SimpleNamespace(media_dir=folder)),'素材任务')
+        monitor.open=True
+        monitor.last={'title':'素材任务'}
+        for i in range(18):
+            monitor.sample(final=True)
+            if monitor.details.get(0,{}).get('assets'):break
+        assert page.evaluate('hits')==[1]
+        clip=monitor.details[0]['assets'][0]
+        assert clip['kind']=='video' and clip['bytes']==25*1024*1024+8
+        assert 'blob:' not in str(monitor.details)
+        assert (Path(folder)/'task-previews'/clip['url'].split('/')[-1]).stat().st_size==clip['bytes']
+        page.goto('about:blank')
     page.set_content(markup())
     snap=rs.reply_snapshot(owner.page,['对照'])
     assert 'layout' in snap,snap
@@ -55,6 +147,21 @@ def test(pw):
     page.set_content(user('对照')+reply('A<button aria-disabled="false">方案一</button><button aria-disabled="false">方案二</button>')+reply('其他'))
     question=rs.reply_snapshot(owner.page,['对照'])
     assert question['texts']==['A','其他'] and question['layout']['choices']==[0]
+    # Later user sends must not evict earlier options. Keep equal choices
+    # distinct and ignore hidden/tool controls. Render before the stream ends.
+    choices='<div data-copy-exclude><button>甲</button><button aria-disabled="true">乙</button></div>'
+    prose='<p>任务 <code>id-7</code></p><ol>'+''.join(f'<li><strong>第{i}项</strong> 内容</li>' for i in range(6))+'</ol>'
+    page.set_content(user('先发')+reply(prose+choices+'<button hidden>隐藏</button>')+user('再发')+
+                     reply('补充'+choices))
+    sample=rs.reply_snapshot(owner.page,['先发','再发'])
+    assert sample['layout']['controls']==[dict(target=i,options=['甲','乙'],disabled=[False,True]) for i in range(2)]
+    assert sample['layout']['choices']==[0,1]
+    assert all('甲' not in t and '乙' not in t for t in sample['texts'])
+    assert sum(m[2]=='item' for m in sample['layout']['styles'][0])==6
+    page.set_content(user('先发')+reply(prose+choices))
+    live=rs.reply_snapshot(owner.page,['先发'])
+    test_open_stream(browser,live)
+
     assert not rs.reply_snapshot(owner.page,['别人的内容'])
     page.set_content(user('对照')+
         '<a data-message-author-role="assistant" href="https://example.org"><div aria-hidden="true">EX</div>'

@@ -1445,6 +1445,9 @@
    const key=liveKey;
    const f=r.followups?.find(v=>v.state==='pending');
    if(!f||refusedChannel.get(f)===key||r.followups.some(v=>v.state==='posting'))return;
+   if(f.pick&&f.account!==r.account){
+     f.state='rejected';drawFollowups(r);save(r);return flush(r)
+   }
    if(f.question&&(!sameOwner(f.account,r.account)||f.question.id!==r.liveQuestion?.id)){
      f.state='rejected';drawFollowups(r);save(r);return flush(r)
    }
@@ -1596,7 +1599,7 @@
    return next
  }
  function hasReply(r){
-   return !!(r.answer||r.output||r.nativeAssets?.some(a=>a.kind==='image'&&!a.poster)||r.widgets?.some(w=>w.kind!=='format'))
+   return !!(r.answer||r.output||r.answer===''&&r.layout?.controls?.length||r.nativeAssets?.some(a=>a.kind==='image'&&!a.poster)||r.widgets?.some(w=>w.kind!=='format'))
  }
  // A negative index is a visible Muse video card whose original is not
  // available locally yet. Text (including promises of media) is not a card.
@@ -1709,6 +1712,10 @@
        const receipt=readReceipt(ack.receipt);
        if(item.state===ack.state&&item.receipt?.text===receipt?.text&&item.receipt?.state===receipt?.state)continue;
        item.receipt=receipt;item.detail=ack.detail;
+       if(item.pick&&ack.state==='rejected'){
+         const w=r.layout?.controls?.find(v=>pickKey(r,v)===item.pick);
+         if(w)delete w.chosen
+       }
        item.state=ack.state;followChanged=true;
        if(item.state==='sent')record(r,'补充消息已送达',item.text)
      }
@@ -1798,7 +1805,7 @@
    // One-shot reset by assignment. Repeated media snapshots must not replay it.
    if(info.unsent?.length&&info.account){
      for(const f of r.followups||[]){
-       if(!f.question&&info.unsent.includes(f.id)&&!sameOwner(f.account,info.account)&&f.state!=='sent'){
+       if(!f.question&&!f.pick&&info.unsent.includes(f.id)&&!sameOwner(f.account,info.account)&&f.state!=='sent'){
          f.account=info.account;f.state='pending';
          delete f.submitted;delete f.receipt;delete f.detail
        }
@@ -2329,7 +2336,10 @@
        if(kind==='image')thumb.loading='lazy';
        const sized=()=>{
          const w=thumb.videoWidth||thumb.naturalWidth,h=thumb.videoHeight||thumb.naturalHeight;
-         if(single&&w&&h)tile.style.aspectRatio=w+'/'+h;
+         if(single&&w&&h){
+           tile.style.aspectRatio=w+'/'+h;
+           if(kind==='video')grid.style.width='min('+Math.min(308,280*w/h)+'px,100%)'
+         }
          if(kind==='video'&&Number.isFinite(thumb.duration)){
            const time=node('time','',playbackTime(thumb.duration));time.ariaLabel='视频时长 '+time.textContent;
            tile.append(time)
@@ -3148,10 +3158,10 @@
  function choiceButtons(w,choose){
    const group=node('div','mc-choices');group.setAttribute('role','group');group.ariaLabel='选择后发送回复';
    const paint=()=>Array.from(group.children).forEach((el,i)=>{
-     el.ariaPressed=String(w.chosen===i);el.disabled=w.chosen!=null
+     el.ariaPressed=String(w.chosen===i);el.disabled=w.chosen!=null||!!w.disabled?.[i]
    });
    w.options.forEach((label,i)=>{
-     const item=button(label,()=>{if(w.chosen==null)return choose(i,paint)});
+     const item=button(label,()=>{if(w.chosen==null&&!w.disabled?.[i]&&group.isConnected)return choose(i,paint)});
      item.title='发送「'+label+'」';group.append(item)
    });
    paint();return group
@@ -3160,17 +3170,21 @@
    if(!db)return;
    // Check and save both bubbles in a single transaction before any network
    // request. Another tab may have answered this same question already.
-   const index=parent.widgets.indexOf(w);
+   const native=parent.layout?.controls?.indexOf(w)??-1;
+   const index=parent.widgets?.indexOf(w);
    let conflict=false;
    try{
      await transaction(store=>{
        const req=store.get(parent.time);
        req.onsuccess=()=>{
-         const prior=req.result?.widgets?.[index];
-         if(!prior||prior.chosen!=null||JSON.stringify(prior.options)!==JSON.stringify(w.options)){
+         const prior=native>=0?req.result?.layout?.controls?.[native]:req.result?.widgets?.[index];
+         if(!prior||prior.chosen!=null||prior.disabled?.[w.chosen]||prior.target!==w.target||
+            req.result.account!==parent.account||req.result.thread?.id!==parent.thread?.id||
+            JSON.stringify(prior.options)!==JSON.stringify(w.options)){
            conflict=true;return
          }
          prior.chosen=w.chosen;
+         if(native>=0)(req.result.picks||={})[pickKey(parent,w)]=w.chosen;
          store.put(req.result);store.add(r)
        };
        return req
@@ -3178,8 +3192,40 @@
    }catch{throw Error('无法保存选择，尚未发送。请检查本机存储空间后重试。')}
    if(conflict)throw Error('问题状态已更新，请刷新查看。未重复发送。')
  }
- function choices(w,parent){
+ function pickKey(r,w){
+   return JSON.stringify([r.account,w.target,w.options])
+ }
+ function nativeChoices(r,bubble,layout,index){
+   if(!Array.isArray(layout?.controls)||bubble.tagName==='A')return;
+   for(const w of layout.controls){
+     if(w?.target!==index||!Array.isArray(w.options)||!w.options.length||
+        !w.options.every(t=>typeof t==='string'&&t.trim()))continue;
+     const key=pickKey(r,w);
+     const follow=r.followups?.find(f=>f.pick===key&&f.account===r.account&&f.state!=='rejected');
+     const chosen=follow?.option??r.picks?.[key];
+     if(Number.isInteger(chosen)&&w.chosen==null)w.chosen=chosen;
+     const group=choices(w,r,true);
+     if(r.error)for(const item of group.children)item.disabled=true;
+     bubble.append(group)
+   }
+ }
+ function choices(w,parent,native=false){
    return choiceButtons(w,async(i,paint)=>{
+     if(native){
+       const key=pickKey(parent,w);
+       if(!parent.layout?.controls?.includes(w)||parent.picks?.[key]!=null)
+         return warn('问题已更新，请查看最新回复。');
+       if(busy&&parent===activeTurn){
+         if(!liveKey||ending||!parent.account)return warn('正在同步回复，请稍后选择。');
+         if((parent.followups?.length||0)>=40)return warn('本轮已达到补充消息上限。');
+         if(parent.followups?.some(f=>f.pick===key&&f.state!=='rejected'))return;
+         const f={id:crypto.randomUUID(),text:w.options[i],account:parent.account,state:'pending',pick:key,option:i};
+         markPosition(parent,f,parent.partial||'');
+         (parent.followups||=[]).push(f);
+         w.chosen=i;paint();drawFollowups(parent);save(parent);flush(parent);bottom();
+         return
+       }
+     }
      if(!loaded||busy||voice||joining||updating)return warn('请等待当前操作完成。');
      const prompt=w.options[i],since=memory().since||0;
      const r={choiceOf:parent.time,since,kind:'chat',prompt,instruction:prompt,params:{},
@@ -3188,6 +3234,7 @@
      w.chosen=i;paint();busy=true;ending=true;update();
      try{await storeChoice(parent,w,r)}
      catch(e){delete w.chosen;paint();busy=false;ending=false;update();throw e}
+     if(native)(parent.picks||={})[pickKey(parent,w)]=i;
      rows.push(r);start(r);
      const pending=node('div','mc-row');list.append(pending);bottom();redraw();
      await run(r,pending)
@@ -3214,7 +3261,7 @@
      if(w.kind==='audio')body.append(player(w));
      if(w.kind==='notice')body.append(node('div','mc-hint',w.text));
      if(body.lastElementChild!==prev)group(['markdown','document'].includes(w.kind)?'file':w.kind,[body.lastElementChild]);
-     if(w.kind==='choices'&&!r.error){
+     if(w.kind==='choices'&&!r.error&&!Array.isArray(layout?.controls)){
        const target=layout?.choices?.[index++];
        let bubble=Number.isInteger(target)?body.querySelectorAll(':scope > .mc-native')[target]:
          Array.from(body.querySelectorAll(':scope > .mc-text')).at(-1);
@@ -3328,12 +3375,12 @@
    }
    const plan=mine?{parts:[text]}:replyPlan(r,text);
    const {parts,layout}=plan;
-   if(text){
+   if(text||layout?.controls?.length){
      for(const [index,part] of parts.entries()){
        const el=mine?node('div','mc-text',part):layout?nativeBubble(part,layout,index):
          rich(part,(r.widgets||[]).flatMap(w=>w.bold||[]));
        body.append(el);
-       if(!mine)group('text',[el])
+       if(!mine){nativeChoices(r,el,layout,index);group('text',[el])}
      }
    }
    if(!mine&&r.referenceOnly){
@@ -3467,7 +3514,10 @@
    let budget=14000,previousAccount;
    const chain=choiceChain(r),origin=chain[0];
    // Late answers must never pick up intervening tasks or their references.
-   const history=origin?[...rows.slice(0,rows.indexOf(origin)),...chain]:rows;
+   const latest=rows.find(t=>t.time===r.previousTime);
+   const sameThread=origin?.thread?.id&&origin.thread.account===origin.account&&origin.account===latest?.account&&
+     latest.thread?.account===origin.account&&latest.thread.id===origin.thread.id;
+   const history=origin&&!sameThread?[...rows.slice(0,rows.indexOf(origin)),...chain]:rows;
    for(const t of history.slice().reverse()){
      if(t.time<=r.since||messages.length>=24||budget<100)break;
      if(t.time>=r.time)continue;
@@ -3493,7 +3543,7 @@
    update();redraw();
    const answering=chain.at(-1);
    const body={messages,delivery_id:r.deliveryId,previous_account:previousAccount||'',choice_reply:!!answering,
-     detached:!!answering&&answering.time!==r.previousTime,
+     detached:!!answering&&!sameThread&&answering.time!==r.previousTime,
      files:attachments.map((data,i)=>({name:originals[i].name,data}))};
    // A failed preflight has no bubble on Muse. Walk only explicit links,
    // never skip an uncertain delivery, another owner or a context reset.
@@ -3559,6 +3609,13 @@
              answer='';show('')
            }
            const before=r.output;
+           // The scoped snapshot also covers DOM-only updates, including
+           // a controls-only bubble or a lost/late text delta.
+           const {bubbles,layout}=delta.mv_activity;
+           if(Array.isArray(bubbles)&&bubbles.length&&bubbles.length===layout?.styles?.length&&
+              bubbles.every(t=>typeof t==='string')&&(answer!==bubbles.join('\n\n')||!answer&&layout.controls?.length)){
+             answer=bubbles.join('\n\n');show(answer)
+           }
            activity(r,delta.mv_activity);
            if(delta.mv_activity.video&&r.output!==before)show(answer,r.output)
          }
@@ -3738,8 +3795,9 @@
            live.hidden=!r.partial&&!!r.output;
            const plan=replyPlan(r),groups=new Map();
            const texts=plan.parts.map((part,i)=>{
-             const el=plan.layout&&part?nativeBubble(part,plan.layout,i):
+             const el=plan.layout&&(part||plan.layout.controls?.length)?nativeBubble(part,plan.layout,i):
                node('div','mc-text',part||r.work||'正在接续任务');
+             nativeChoices(r,el,plan.layout,i);
              return {nodes:[el]}
            });
            groups.set('text',texts);
@@ -4151,7 +4209,11 @@
      const legacy=bound&&!r.instruction&&!r.prompt&&r.attachments?.length&&!r.followups?.length&&
        !r.bubbles?.length&&!r.layout&&!r.output&&r.answer&&!r.error&&!r.stopped;
      const pending=pendingVideo(r);
-     if(!(bound&&(lost||pending||legacy)||!r.output&&(r.stopped||r.error==='已停止接收回复')))continue;
+     // An older client saved only the last question and skipped
+     // poster-backed video steps. Backfill only an identical verified turn.
+     const enrich=bound&&!lost&&!pending&&!legacy&&r.answer&&r.layout&&r.followups?.length&&
+       !Array.isArray(r.layout.controls)&&r.bubbles?.length&&rows.indexOf(r)>=rows.length-24;
+     if(!(bound&&(lost||pending||legacy||enrich)||!r.output&&(r.stopped||r.error==='已停止接收回复')))continue;
      const id=r.deliveryId||r.followups?.at(-1)?.id;
      if(!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(id))continue;
      clearTimeout(recoveryTimers.get(r));recoveryTimers.delete(r);
@@ -4159,6 +4221,31 @@
        const data=await api('/studio-chat/recovered',{method:'POST',
          body:JSON.stringify({account:r.account,delivery_id:id,thread:r.thread?.id||''}),signal:AbortSignal.timeout(4000)});
        if(!rows.includes(r)||activeTurn===r||(r.thread?.id&&data.thread!==r.thread.id))continue;
+       if(enrich){
+         if(data.thread!==bound||JSON.stringify(data.bubbles)!==JSON.stringify(r.bubbles)||
+            r.answer!==r.bubbles.join('\n\n')||r.thread.account!==r.account||
+            !Array.isArray(data.layout?.controls))continue;
+         let updated=false;
+         if(data.layout.controls.length&&!r.widgets?.some(w=>w.kind==='choices'&&w.chosen!=null)){
+           r.layout.controls=data.layout.controls;updated=true
+         }
+         if(r.nativeTitle&&data.task?.title===r.nativeTitle){
+           for(const d of data.task.details||[]){
+             const ev=r.nativeSteps?.[d.index];
+             if(!ev||ev.account!==r.account||ev.label!==d.label||!d.body||d.body!==ev.body)continue;
+             const media=taskAssets(d.assets);
+             if(!media.some(a=>a.kind==='video')||ev.assets?.some(a=>a.kind==='video'))continue;
+             ev.assets=media;updated=true
+           }
+         }
+         if(updated){
+           r.layout.controls??=[];
+           const row=document.getElementById('turn-'+r.time+'-0');
+           if(row)replaceReply(row,r);
+           found=true;redraw();await save(r)
+         }
+         continue
+       }
        if(data.inbox&&inboxes.get(r.time)?.token!==data.inbox){
          listen(r,data.inbox);
          found=true

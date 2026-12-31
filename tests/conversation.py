@@ -497,7 +497,10 @@ def run(root, capture=None):
         p.fill('.mc-memory textarea','')
         p.get_by_text('保存设置',exact=True).click()
         _,data=ask('如何续拍视频？')
-        assert len(data['messages'])==1 and '825' not in str(data)
+        # A random delivery UUID may contain the digits 825. Inspect
+        # all request content except that independently generated token.
+        content={k:v for k,v in data.items() if k!='delivery_id'}
+        assert len(data['messages'])==1 and '825' not in str(content),content
         state['stream']='revision'
         ask('这条视频的分辨率是多少？')
         final='实测分辨率是 720×960。\n\n谢谢，谢谢。'

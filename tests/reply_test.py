@@ -651,6 +651,38 @@ with tempfile.TemporaryDirectory() as tmp:
         assert edits==['相同\n\n相同'] and scoped.thread_id=='current'
         scoped._send.assert_called_once_with('')
 
+    # A shrinking global DOM count and a stale unformatted tail used
+    # to hold a full, verified single bubble until the video finished.
+    clock[0]=0
+    active=rs.Turn(Mock(current_acc_id='owner'))
+    active.key='first'
+    active.base=(11,'old')
+    active.count=11
+    active.channel=rs.Channel(threading.Event())
+    active._send=Mock()
+    def lagged_poll():
+        active.observed=7
+        active.snapshot='prefix'
+        active.native_busy=True
+        active.latest={}
+    active._poll_chat=lagged_poll
+    def anchored_text(page,keys):
+        assert keys==['first']
+        rich=dict(styles=[[[0,6,'weight',600]]],order=[['text',0]],controls=[])
+        if clock[0]>30:rich['controls']=[dict(target=0,options=['A','B'])]
+        return dict(thread='current',texts=['prefix and full reply'],layout=rich)
+    with patch('time.monotonic',lambda:clock[0]),patch.object(rs,'chat_cards',return_value=[]), \
+         patch.object(rs,'reply_snapshot',side_effect=anchored_text):
+        events=rs.native_events(active,'first',Stop())
+        layouts=[]
+        for piece in events:
+            if isinstance(piece,rs.Activity) and piece.info.get('layout'):
+                layouts.append(piece.info['layout'])
+                if len(layouts)==2:break
+        assert active.out=='prefix and full reply' and active.native_busy
+        assert not layouts[0]['controls'] and layouts[1]['controls'][0]['options']==['A','B']
+        active._send.assert_called_once_with('first')
+
     # Reproduce a 5s partial result followed by the final 10s video.
     # Deliberately keep Muse busy, with no second user input.
     def live_video_turn(streaming):

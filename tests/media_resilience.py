@@ -28,9 +28,24 @@ def same_source(folder):
     assert turn.read(engine,[item])[0]['url']==found[0]['url']
     assert page.js.call_count==2
     # WebM is a valid container for both media elements. Keep their roles apart.
-    page.js=Mock(return_value=[[0,b64encode(b'\x1aE\xdf\xa3'+bytes(128)).decode()]])
+    clip=b'\x1aE\xdf\xa3'+bytes(128)
+    encoded=b64encode(clip).decode()
+    # Audio uses the batch API. Videos are transferred by byte range.
+    page.js=Mock(side_effect=[[[0,encoded]],[len(clip),encoded]])
     for kind in ('audio','video'):
         assert turn.read(engine,[dict(kind=kind,src='blob:clip')])[0]['kind']==kind
+
+
+def truncated_ranges(folder):
+    page=Mock()
+    part=b64encode(b'0000ftyp').decode()
+    page.js.side_effect=[[16,part],[15,part],[16,'']]
+    engine=SimpleNamespace(page=page,cfg=SimpleNamespace(media_dir=folder))
+    media=rw.TaskMedia()
+    item=dict(kind='video',src='blob:small')
+    for i in range(5):assert not media.read(engine,[item])
+    assert not media.files and not media.loading and media.transfer is None
+    assert page.js.call_count==3
 
 
 def partial_write(folder):
@@ -109,7 +124,7 @@ def duplicate_upload(folder):
 
 
 failures=[]
-for check in (same_source,partial_write,many_previews,duplicate_upload):
+for check in (same_source,truncated_ranges,partial_write,many_previews,duplicate_upload):
     with TemporaryDirectory() as tmp:
         try:
             check(Path(tmp))

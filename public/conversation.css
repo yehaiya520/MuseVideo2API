@@ -298,7 +298,7 @@ body:has(#operations:not([hidden]) .mc:not([hidden])){background:#fbfbfb}
 .mc-rich code,.mc-paper code{font: .88em Consolas,monospace;padding:0 2px;background:#ffffff64;border-radius:4px;color:inherit}
 .mc-rich strong{font-weight:700}
 .mc-body:has(>.mc-file,>.mc-player,>.mc-space)>.mc-text{border-bottom-left-radius:6px}
-#operations .mc .mc-choices{display:grid;grid-template-columns:minmax(0,1fr);gap:10px;margin:13px 1px 6px;min-width:min(300px,56vw);white-space:normal}
+#operations .mc .mc-choices{display:grid;grid-template-columns:minmax(0,1fr);gap:10px;margin:12px 0 6px;min-width:min(300px,56vw);white-space:normal}
 #operations .mc .mc-choices:only-child{margin:5px 0}
 #operations .mc .mc-choices button{justify-content:space-between;text-align:left;line-height:1.4;font-size:inherit;min-height:44px;padding:9px 12px;border-radius:11px;border:1px dashed #a6abb1;overflow-wrap:anywhere;white-space:normal;transition:background .14s,border-color .14s,opacity .16s}
 #operations .mc .mc-choices button:not(:disabled):hover{background:#ffffff69;border-color:#626970}
@@ -803,7 +803,7 @@ body:has(#operations:not([hidden]) .mc:not([hidden])){background:#fbfbfb}
 #operations .mc .mc-native{
  color:var(--ink);white-space:pre-wrap;overflow-wrap:anywhere;
  padding:11px 15px;line-height:22px;font-size:16px;letter-spacing:normal;
- max-width:min(576px,100%);border-radius:22px;min-width:0
+ max-width:min(612px,100%);border-radius:22px;min-width:0
 }
 #operations .mc .mc-native:has(+.mc-native){border-bottom-left-radius:6px}
 #operations .mc .mc-native+.mc-native{border-top-left-radius:6px}
@@ -815,7 +815,7 @@ body:has(#operations:not([hidden]) .mc:not([hidden])){background:#fbfbfb}
 #operations .mc .mc-native-heading{font-weight:600;font-size:1.12em}
 #operations .mc .mc-native-quote{border-inline-start:3px solid currentColor;padding-inline-start:9px}
 #operations .mc .mc-native :is(code,.mc-native-pre){
- font:15px/22px Consolas,monospace;white-space:pre-wrap;overflow-wrap:anywhere;
+ font:400 15px/22px "Courier New",monospace;white-space:pre-wrap;overflow-wrap:anywhere;
  background:color-mix(in srgb,var(--ink) 6%,transparent);border-radius:0;padding:0 2px
 }
 #operations .mc .mc-native a.mc-native-link{
@@ -853,3 +853,7 @@ body:has(#operations:not([hidden]) .mc:not([hidden])){background:#fbfbfb}
 }
 #operations .mc .mc-native .mc-site-action:hover{text-decoration:underline}
 #operations .mc .mc-site-icon svg{width:20px;height:20px}
+
+#operations .mc .mc-summary .mc-report :not(pre)>code{font:400 1em/1.45 "Courier New",monospace;color:inherit}
+#operations .mc .mc-summary .mc-tiles.video.single .mc-tile>svg{left:50%;bottom:50%;width:20px;height:20px;transform:translate(-50%,50%)}
+#operations .mc .mc-summary .mc-tiles.video.single .mc-tile:not(:hover):not(:focus-visible)>time{opacity:0}
