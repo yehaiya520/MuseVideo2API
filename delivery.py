@@ -537,6 +537,47 @@ def install_media_leases(api):
     return current
 
 
+class ImageDelivery:
+    """Supply the upstream writer with verified bytes, never its thumbnail fallback."""
+    def __init__(self,engine,stop_error):
+        self.engine=engine
+        self.stop_error=stop_error
+        self.original=None
+
+    def __getattr__(self,name):
+        return getattr(self.engine,name)
+
+    def _wait_attachment(self,*args,**kwargs):
+        from reply_widgets import original_image,task_extension
+        import base64
+        self.original=None
+        att=self.engine._wait_attachment(*args,**kwargs)
+        if not att:return att
+        src=att.get('src') or ''
+        if 'presentation-image' not in (att.get('tid') or '') and not src.startswith('blob:'):
+            return att
+        for wait in (12000,20000):
+            if kwargs.get('stop_event') and kwargs['stop_event'].is_set():break
+            try:
+                encoded,w,h=original_image(self.page,src,wait=wait)
+                data=base64.b64decode(encoded,validate=True)
+                ext=task_extension(data,'image')
+                self.original=(src,data,'image/'+('jpeg' if ext=='jpg' else ext))
+                return dict(att,w=w,h=h)
+            except Exception:
+                log.warning('Muse original unavailable, refusing to deliver the preview')
+        raise self.stop_error('暂未取回 Muse 原图，请在原会话查看。未使用缩略图，也未重新提交。')
+
+    def _full_image_src(self,att):
+        if self.original:return None
+        return self.engine._full_image_src(att)
+
+    def extract_bytes(self,src,expect):
+        if self.original and self.original[0]==src:
+            return self.original[1],self.original[2],''
+        return self.engine.extract_bytes(src,expect=expect)
+
+
 def install(api):
     from types import SimpleNamespace
     import engine as core
@@ -665,7 +706,8 @@ def install(api):
                     except Exception as exc:
                         raise StopRetry('换号时无法恢复追加附件，已停止提交。') from exc
                     upload_hashes.update(digest for _,digest in paths)
-            return attached(self,prompt,expect,deadline,on_progress,stop_event,upload_hashes)
+            source=ImageDelivery(self,StopRetry) if expect=='image' else self
+            return attached(source,prompt,expect,deadline,on_progress,stop_event,upload_hashes)
         except (core.MuseDeliveryError,core.MuseQuotaExhaustedError,core.MuseServiceBusyError,
                 core.MuseModelRefusalError,core.MuseAttachmentRejectedError):
             raise

@@ -126,6 +126,8 @@
    readyLink.replaceChildren(view,button('关闭作品提示',hide,'close'));readyLink.hidden=false
  }
  const urls=new Map(),url=a=>{
+   // Repaired historical blobs may still be in the one-hour preview cache.
+   if(a.kind==='image'&&/^\/studio-task-media\/[a-f0-9]{40}\.\w+$/.test(a.url))return a.url+'?original=1';
    if(a.url)return a.url;
    if(!urls.has(a.file))urls.set(a.file,URL.createObjectURL(a.file));
    return urls.get(a.file)
@@ -1676,12 +1678,16 @@
          if(change.task)applyTask(r,change.task);
          if(change.acks)applyAcks(r,change);
          applyMoods(r,change.moods);
-         if(!rejoined&&!change.layout&&!change.bubbles&&!change.assets&&!change.videos&&!change.video&&!change.widgets&&!(change.acks&&replyPlan(r).inline.size)){
+         if(!rejoined&&!('image_pending' in change)&&!change.layout&&!change.bubbles&&!change.assets&&!change.videos&&!change.video&&!change.widgets&&!(change.acks&&replyPlan(r).inline.size)){
            watch.revision=data.revision;
            redraw();await save(r);rememberInboxes();
            continuePolling();return
          }
-         if(change.assets)r.nativeAssets=taskAssets(change.assets);
+         if('image_pending' in change)r.imagePending=change.image_pending;
+         if(change.assets){
+           r.nativeAssets=taskAssets(change.assets);
+           if(!r.output)r.output=r.nativeAssets.find(a=>a.kind==='image'&&!a.poster)
+         }
          for(const file of change.videos||(change.video?[change.video]:[]))receivedVideo(r,file);
          if(r.stopped&&(change.video||change.videos?.length)){
            delete r.stopped;delete r.error;delete r.localNotice
@@ -1734,6 +1740,7 @@
  }
  function applyTask(r,info){
    if(Array.isArray(info.history))r.nativeHistory=info.history;
+   if('image_pending' in info)r.imagePending=info.image_pending;
    if(Array.isArray(info.assets))r.nativeAssets=taskAssets(info.assets);
    if(typeof info.reply==='string')r.mediaReply=info.reply;
    if(info.title){
@@ -1805,7 +1812,7 @@
        if(r.nativeSteps?.length)past.push({account:r.nativeAccount,title:r.nativeTitle||r.prompt,
          steps:r.nativeSteps.map(ev=>ev.label),details:r.nativeSteps.map((ev,index)=>({...ev,index}))});
        delete r.liveQuestion;delete r.receipt;delete r.liveLabel;delete r.bubbles;delete r.layout;applyMoods(r,[]);drawReceipt(r);
-       delete r.nativeSchedule;delete r.nativeState;delete r.undelivered;delete r.nativeTitle;delete r.nativeSummary;delete r.nativeSteps;delete r.nativeGenerating;delete r.nativeHistory;delete r.nativeAssets;delete r.mediaReply;
+       delete r.nativeSchedule;delete r.nativeState;delete r.undelivered;delete r.nativeTitle;delete r.nativeSummary;delete r.nativeSteps;delete r.nativeGenerating;delete r.nativeHistory;delete r.nativeAssets;delete r.imagePending;delete r.mediaReply;
        for(const f of r.followups||[]){
          if(!f.account||sameOwner(f.account,account))continue;
          if(f.state==='posting'&&!f.submitted&&!f.question){
@@ -3735,6 +3742,8 @@
    }
    if(!mine&&pendingVideo(r)&&!interrupted(r)&&!r.error)
      body.append(node('div','mc-hint','工作台 · 正在接收 Muse 已返回的视频文件'));
+   if(!mine&&r.imagePending)
+     body.append(node('div','mc-hint','工作台 · 尚未取回全部原图，可在 Muse 原会话查看。'));
    if(!mine&&r.localNotice)body.append(node('div','mc-hint','工作台 · '+r.localNotice));
    const asset=assets.length===1?assets[0]:null;
    if(r.output&&!mine&&r.attachments.some(a=>a.kind===r.output.kind)){

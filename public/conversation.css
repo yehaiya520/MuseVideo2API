@@ -278,6 +278,8 @@ body:has(#operations:not([hidden]) .mc:not([hidden])){background:#fbfbfb}
 #operations .mc .mc-row.mine .mc-body>.mc-text:not(:first-child){border-top-right-radius:6px}
 .mc-row .mc-body>img,.mc-row .mc-body>video{border-radius:20px}
 .mc-row.mine .mc-body>img,.mc-row.mine .mc-body>video{border-bottom-right-radius:6px}
+#operations .mc .mc-row:not(.mine) .mc-body>img:only-of-type{max-width:min(220px,100%);max-height:min(220px,49dvh);border-radius:22px}
+#operations .mc .mc-row:not(.mine) .mc-body>.mc-text+img:only-of-type{border-top-left-radius:6px}
 .mc-row:not(.mine) .mc-body>img,.mc-row:not(.mine) .mc-body>video{border-bottom-left-radius:6px}
 .mc-text{font-weight:400;line-height:1.4}
 #operations .mc .mc-avatar:hover .mc-disc{outline:2px solid #8dbfed88}

@@ -167,6 +167,81 @@ def test_linked_tasks():
 
 test_linked_tasks()
 
+def test_chat_originals(page,adapter,tmp):
+    import base64
+    from delivery import ImageDelivery
+    page.set_content("""<main>
+      <div data-message-author-role="user">第一轮</div>
+      <div data-testid="hatch-chat-attachment-presentation-image"><button><img></button></div>
+      <div data-message-author-role="user">第二轮</div>
+      <div data-testid="hatch-chat-attachment-presentation-image">
+        <button><img alt="甲"></button><button disabled><img alt="乙"></button>
+      </div></main>""")
+    expected=page.evaluate("""async()=>{
+      const paint=(width,height)=>{
+        const c=document.createElement('canvas');c.width=width;c.height=height;
+        c.getContext('2d').fillRect(0,0,12,9);return c.toDataURL()
+      };
+      window.clicks=[];
+      const raw=[];
+      for(const [i,card] of Array.from(document.images).entries()){
+        card.src=paint(496+i,280);await card.decode();
+        raw.push(paint(2559+i,1440));
+        card.parentElement.onclick=()=>{
+          clicks.push(i);
+          const d=document.createElement('div');d.role='dialog';
+          d.innerHTML='<button data-pel-click="media_close">关闭</button><img><div data-pel-click="media_edit_action"><img></div>';
+          d.firstChild.onclick=()=>d.remove();
+          d.querySelector('img').src=paint(3200,1800);
+          const active=d.lastChild.firstChild;
+          active.src=card.src;active.alt=card.alt;
+          document.body.append(d);
+          setTimeout(()=>{active.src=raw[i]},130)
+        }
+      }
+      return raw
+    }""")
+    def data(i):return base64.b64decode(expected[i].split(',')[1])
+    def read(asset):return (Path(tmp)/'task-previews'/asset['url'].split('/')[-1]).read_bytes()
+    media=rw.TaskMedia()
+    assert not media.from_reply(adapter,['第一轮'])
+    first=media.from_reply(adapter,['第二轮'])
+    assert media.reply_pending and len(first)==1 and read(first[0])==data(1)
+    assert page.evaluate('clicks')==[1] and not page.locator('[role=dialog]').count()
+    page.locator('main button').last.evaluate('b=>b.disabled=false')
+    media.retry_after.clear()
+    both=media.from_reply(adapter,['第二轮'])
+    assert not media.reply_pending and [read(f) for f in both]==[data(1),data(2)]
+    assert media.from_reply(adapter,['第二轮'])==both and page.evaluate('clicks')==[1,2]
+    src=page.locator('main img').last.evaluate('im=>im.src')
+    adapter._wait_attachment=lambda:dict(tid='hatch-chat-attachment-presentation-image',src=src)
+    job=ImageDelivery(adapter,RuntimeError)
+    item=job._wait_attachment()
+    assert (item['w'],item['h'])==(2561,1440) and job._full_image_src(item) is None
+    assert job.extract_bytes(src,'image')==(data(2),'image/png','')
+    page.evaluate("""()=>{document.body.insertAdjacentHTML('beforeend','<div role="dialog"><button data-pel-click="media_close">其他会话</button></div>')}""")
+    try:job._wait_attachment()
+    except RuntimeError as e:assert '原图' in str(e)
+    else:raise AssertionError('must not fall back to a thumbnail')
+    assert page.evaluate('clicks')==[1,2,2] and page.locator('[role=dialog]').count()==1
+    # In a task detail the viewer opens over the existing task dialog
+    # and has no editing toolbar. Its foreground is still the same original.
+    page.evaluate("""()=>{
+      const d=document.querySelector('[role=dialog]'),b=document.querySelector('main button');
+      d.replaceChildren(b);
+      const open=b.onclick;
+      b.onclick=()=>{
+        open();
+        const layer=document.body.lastChild.lastChild;
+        delete layer.dataset.pelClick;layer.className='relative z-10'
+      }
+    }""")
+    src=page.locator('[role=dialog] img').evaluate('im=>im.src')
+    step=media.read(adapter,[dict(kind='image',original=True,src=src)])
+    assert read(step[0])==data(0) and page.locator('[role=dialog]').count()==1
+    print('PASS native image originals, delayed multi-image viewer, existing dialog, no thumbnail fallback')
+
+
 def test_slow_task_dialog():
     # A resumed task can be absent, then show a shell before the real steps.
     engine=Mock()
@@ -337,6 +412,7 @@ with tempfile.TemporaryDirectory() as tmp:
             assert [a['name'] for a in matched]==['关键帧','后续帧']
             assert matched[0]['url']==asset['url'] and matched[0]['url']!=matched[1]['url']
             assert rw.TaskMedia().from_reply(adapter,['山湖视频','再检查一次'])[0]['bytes']==asset['bytes']
+            test_chat_originals(page,adapter,tmp)
         page.set_content("""<div class="group/msg"><div class="hatch-chat-groupable-bubble chat-user-bubble">生成视频</div></div>
          <div class="group/msg"><div class="hatch-chat-groupable-bubble hatch-agent-bubble-bg">label.pdf</div>
          <div style="white-space:pre" class="hatch-chat-groupable-bubble chat-user-bubble">你：\n\nThank you.\n\n\n\n查收附件</div></div>

@@ -536,7 +536,9 @@ STATUS = r"""((prompt,started,open,title,seen,canOpen,reading)=>{
          const box=el.closest('button,[role=button]');
          const poster=kind==='image'&&!!box&&videoPane&&
            !!(box.querySelector('svg,[data-testid*=play]')||/播放|play/i.test(box.ariaLabel||''));
-         media.push({kind,src,poster,name:(el.alt||'').slice(0,160)});
+         const original=kind==='image'&&!poster&&!!box&&(box.dataset.pelClick==='chat_media_click'||
+           box.matches('button.hatch-chat-groupable-bubble')&&/^(打开.{0,8}图|open .{0,20}image)/i.test(box.ariaLabel||''));
+         media.push({kind,src,poster,original,name:(el.alt||'').slice(0,160)});
          if(media.length>=24)break
        }
        if(body||media.length||documents.length||summary){
@@ -639,7 +641,8 @@ REPLY_IMAGES = r"""(keys=>{
    const src=img?.currentSrc||img?.src;
    if(!src||!img.getClientRects().length||src.length>2000000||out.some(a=>a.src===src)||
        (img.naturalWidth&&img.naturalWidth<60&&img.naturalHeight<60))continue;
-   out.push({kind:'image',src,name:(img.alt||'').slice(0,160)});
+   const original=!!img.closest('button,[role=button],[data-message-role=assistant]')||src.startsWith('blob:');
+   out.push({kind:'image',src,original,name:(img.alt||'').slice(0,160)});
    if(out.length===24)break
  }
  return out
@@ -682,6 +685,66 @@ TASK_BYTES = r"""(async(items,limit,reply)=>{
  }finally{clearTimeout(timer)}
  return result
 })""".replace('__REPLY_IMAGES__',json.dumps(IMAGE_SELECTOR))
+
+
+# The chat card, the lightbox backdrop and adjacent gallery entries are all
+# previews. Read the active canvas only, while this card still owns the viewer.
+ORIGINAL_IMAGE = r"""(async(src,limit,wait,step)=>{
+ const current=el=>el.currentSrc||el.src;
+ const visible=el=>el.getClientRects().length&&!el.closest('[hidden],[aria-hidden=true]');
+ const close='button[data-pel-click="media_close"]';
+ const selector=step?'[role=dialog] img,dialog[open] img':__IMAGES__;
+ const cards=[...document.querySelectorAll(selector)].filter(el=>visible(el)&&current(el)===src&&
+   !el.closest('aside,nav,form,[data-message-role=user],[data-message-author-role=user],[class*=chat-user-bubble],[class*=hatch-user-bubble-bg]'));
+ if(cards.length!==1||document.querySelector(close))return null;
+ const card=cards[0],open=card.closest('button,[role=button]');
+ if(!open||open.disabled||open.ariaDisabled==='true'||!card.naturalWidth||
+    open.closest('a,form')||open.dataset.pelClick&&open.dataset.pelClick!=='chat_media_click')return null;
+ const stale=new Set(document.querySelectorAll('[role=dialog],dialog[open]'));
+ const sleep=()=>new Promise(ok=>setTimeout(ok,80));
+ const path=location.pathname,end=performance.now()+wait;
+ let viewer,button;
+ try{
+   open.click();
+   while(performance.now()<end){
+     await sleep();
+     if(location.pathname!==path)return null;
+     if(!viewer){
+       button=document.querySelector(close);
+       if(!button)continue;
+       viewer=button.closest('[role=dialog],dialog[open]');
+       if(!viewer||stale.has(viewer))return null;
+     }
+     if(!viewer.isConnected||!card.isConnected||current(card)!==src)return null;
+     // Task-step lightboxes have a single foreground layer and no edit toolbar.
+     const canvas=step?':scope > .relative > img':'[data-pel-click=media_edit_action] img';
+     const active=[...viewer.querySelectorAll(canvas)]
+       .filter(im=>visible(im)&&!im.closest('button,[role=button]'));
+     if(active.length!==1)continue;
+     const im=active[0],source=current(im),w=im.naturalWidth,h=im.naturalHeight;
+     if(!im.complete||!source||source===src||!w||!h||w<card.naturalWidth||h<card.naturalHeight)continue;
+     if(card.alt&&im.alt&&card.alt!==im.alt)return null;
+     const data=await __BYTES__([[0,source]],limit,false);
+     if(data.length&&viewer.contains(im)&&current(im)===source&&location.pathname===path&&
+        card.isConnected&&current(card)===src)return [data[0][1],w,h];
+     return null
+   }
+   return null
+ }finally{
+   if(viewer&&!stale.has(viewer)&&viewer.contains(button)&&button.isConnected){
+     button.click();
+     for(let i=0;i<10&&viewer.isConnected;i++)await sleep()
+   }
+ }
+})""".replace('__IMAGES__',json.dumps(IMAGE_SELECTOR)).replace('__BYTES__',TASK_BYTES)
+
+
+def original_image(page,src,limit=24*1024*1024,*,step=False,wait=12000):
+    args=json.dumps([src,limit,wait,step])
+    result=page.js(ORIGINAL_IMAGE+'(...'+args+')',await_promise=True,timeout=wait/1000+5)
+    if not isinstance(result,list) or len(result)!=3 or len(result[0])>limit*4//3+4:
+        raise ValueError('Muse 原图尚未就绪')
+    return result
 
 
 # Do not put an entire movie in one CDP frame (or in a chat event).
@@ -727,6 +790,12 @@ class TaskMedia:
 
     def __init__(self):
         self.sources={}
+        self.reply_pending=False
+        self.reply_sources=[]
+        self.retry_after={}
+        # Reserve a separate allowance for the final gallery. A long task's
+        # intermediate frames must not consume the final delivery budget.
+        self.reply_remaining=72*1024*1024
         self.attempts={}
         self.files={}
         self.remaining=72*1024*1024
@@ -778,10 +847,13 @@ class TaskMedia:
         self.transfer=None
 
     def from_reply(self,engine,keys):
+        self.reply_pending=False
+        self.reply_sources=[]
         if not keys or not keys[0]:return []
         try:
             items=engine.page.js(REPLY_IMAGES+'('+json.dumps(keys)+')',timeout=2)
             if isinstance(items,list) and items:
+                self.reply_sources=[item['src'] for item in items]
                 return self.read(engine,items,reply=True)
         except Exception:
             pass
@@ -791,12 +863,22 @@ class TaskMedia:
         import hashlib
         import secrets
         pending=[]
+        originals=[]
         requested=set()
+        def source_key(item):
+            # A step may already have cached the same blob as a poster.
+            return ('original' if item.get('original') else item['kind'],hashlib.sha256(item['src'].encode()).digest())
         self.loading=False
         for i,item in enumerate(items):
             src=item['src']
             if len(src)>2_000_000:continue
-            key=(item['kind'],hashlib.sha256(src.encode()).digest())
+            key=source_key(item)
+            if item.get('original'):
+                if (not self.sources.get(key) and key not in requested and
+                        time.monotonic()>=self.retry_after.get(key,0)):
+                    originals.append((i,src))
+                    requested.add(key)
+                continue
             if (key not in requested and not self.sources.get(key) and self.attempts.get(key,0)<2
                     and (key in self.sources or len(self.sources)<96)):
                 requested.add(key)
@@ -809,12 +891,27 @@ class TaskMedia:
                 pending.append((i,src))
                 self.attempts[key]=self.attempts.get(key,0)+1
                 self.sources[key]=None
-        if pending and self.remaining:
+        remaining=self.reply_remaining if reply else self.remaining
+        if (pending or originals) and remaining:
             try:
-                limit=min(24*1024*1024,self.remaining)
+                limit=min(24*1024*1024,remaining)
                 batch=engine.page.js(TASK_BYTES+'(...'+json.dumps([pending,limit,reply])+')',
-                                     await_promise=True,timeout=3)
-                for i,encoded in batch or []:
+                                     await_promise=True,timeout=3) if pending else []
+                # Stream a single response at a time. Never read the thumbnail
+                # on viewer failure or treat a partial gallery as acknowledged.
+                def payloads():
+                    yield from batch or []
+                    for index,src in originals:
+                        available=self.reply_remaining if reply else self.remaining
+                        if available<=0:break
+                        try:
+                            encoded,_,_=original_image(engine.page,src,min(24*1024*1024,available),step=not reply)
+                            yield index,encoded
+                        except Exception:
+                            self.retry_after[source_key(items[index])]=time.monotonic()+3
+                            if reply:break
+                for i,encoded in payloads():
+                    limit=min(24*1024*1024,self.reply_remaining if reply else self.remaining)
                     if not isinstance(i,int) or not 0<=i<len(items) or len(encoded)>limit*4//3+4:continue
                     item=items[i]
                     kind=item['kind']
@@ -840,9 +937,10 @@ class TaskMedia:
                                 path.unlink(missing_ok=True)
                                 continue
                             self.files[digest]=dict(url='/studio-task-media/'+name,kind=kind,bytes=len(data))
-                            self.remaining-=len(data)
-                            limit-=len(data)
-                        self.sources[(kind,hashlib.sha256(item['src'].encode()).digest())]=self.files[digest]
+                            if reply:self.reply_remaining-=len(data)
+                            else:self.remaining-=len(data)
+                        self.sources[source_key(item)]=self.files[digest]
+                        self.retry_after.pop(source_key(item),None)
                     except (ValueError,OSError):continue
             except Exception:
                 # A provisional thumbnail must never prevent the final file.
@@ -850,7 +948,10 @@ class TaskMedia:
         found=[]
         for item in items:
             if len(item['src'])>2_000_000:continue
-            asset=self.sources.get((item['kind'],hashlib.sha256(item['src'].encode()).digest()))
+            asset=self.sources.get(source_key(item))
+            if reply and not asset:
+                self.reply_pending=True
+                break
             if asset:
                 found.append(dict(asset,name=item.get('name',''),poster=bool(item.get('poster'))))
         return found
