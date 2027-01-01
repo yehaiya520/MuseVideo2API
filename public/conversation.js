@@ -40,6 +40,8 @@
    trash:'M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15M10 10v7m4-7v7',
    source:'M7 7l-5 5 5 5m10-10 5 5-5 5M14 3l-4 18',
    chevron:'M4.5 8.5 12 16l7.5-7.5',
+   clockHands:'M12 5v7H6',
+   bell:'M5 16Q4 16 5 14L6 12L6.5 8A5.5 5.5 0 0 1 17.5 8L18 12L19 14Q20 16 19 16ZM10 18a2 2 0 0 0 4 0',
    scheduled:'M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0ZM12 6v6l4 2',
    note:'M7 2h10q3 0 3 3v14q0 3-3 3H7q-3 0-3-3V5q0-3 3-3ZM8 8h8m-8 5h5',
    screen:'M5 3h14q3 0 3 3v9q0 3-3 3H5q-3 0-3-3V6q0-3 3-3ZM10 18v3m4-3v3m-7 0h10',
@@ -76,6 +78,7 @@
    b.append(icon?glyph(icon):label);b.onclick=()=>Promise.resolve().then(fn).catch(e=>warn(e.message));return b
  }
  const list=q('.mc-list'),feed=q('.mc-feed'),box=q('form'),input=q('textarea'),files=q('input'),mode=q('#mcMode'),ratio=q('#mcRatio'),sec=q('#mcSec'),send=act('send');
+ let schedulePopup=null,scheduleDraft=null;
  const labels={image:'图片',video:'视频',chat:'对话',extend:'续拍视频'};
  const prefsKey='mv.chat.memory';
  function memory(){
@@ -218,7 +221,8 @@
    act('dictate').hidden=!loaded||!canDictate||!!voice||state==='mic';
    act('dictate').title=act('dictate').ariaLabel=busy?'语音输入下一条消息':'继续语音输入';
    input.placeholder=voice?'语音输入':busy?'继续补充消息':'消息';
-   act('tools').hidden=busy;
+   if(scheduleDraft&&!input.value.startsWith(scheduleDraft.prefix))scheduleDraft=null;
+   act('tools').hidden=busy||!!scheduleDraft;
    act('tools').setAttribute('aria-expanded',String(!q('.mc-opts').hidden));
    send.replaceChildren(glyph(state));
    input.style.height='auto';input.style.height=Math.min(input.scrollHeight,innerHeight*.22)+'px'
@@ -1616,15 +1620,16 @@
  }
  // A saved turn is only a candidate. The server must first re-open and
  // verify its account, route, and last native send on the owning page.
- let primary='',mainTurn=null,mainOpening=false,mainRetry=0,switching='',epoch=0;
+ let primary='',latestSide=null,mainTurn=null,mainOpening=false,mainRetry=0,switching='',epoch=0;
  let chosen=sessionStorage.getItem('mv.chat.account')||'';
  const manualName='mv.chat.temporary';
  let temporary=sessionStorage.getItem(manualName)||'';
  function selectOwner(account,manual){
    if(account!==chosen){
+     schedulePopup?.close();
      epoch++;
      for(const [key,w] of inboxes)if(w.account!==account)stopInbox(key,true);
-     mainTurn=null;primary='';mainRetry=0
+     latestSide=null;mainTurn=null;primary='';mainRetry=0
    }
    chosen=account;temporary=manual?account:'';
    sessionStorage.setItem('mv.chat.account',chosen);
@@ -1658,7 +1663,7 @@
  async function mainConnection(account,manual=false){
    if(!account||!navigator.onLine||!loaded)return;
    const version=epoch;
-   const cached=mainTurn?.account===account?mainTurn:rows.findLast(t=>t.inbound&&t.account===account&&t.time>(memory().since||0));
+   const cached=mainTurn?.account===account?mainTurn:rows.findLast(t=>t.inbound&&!t.sideThread&&t.account===account&&t.time>(memory().since||0));
    const cursor=cached?.cursor??sessionStorage.getItem('mv.main.'+account);
    const data=await api('/studio-chat/main',{method:'POST',body:JSON.stringify({
      account,cursor,manual:manual||account===temporary
@@ -1751,6 +1756,19 @@
    delete r.streamLost;delete r.error;delete r.localNotice;delete r.inboxStatus;
    delete r.liveLabel;delete r.work
  }
+ function listenSide(account,side){
+   if(!side?.thread||!side.anchor||!side.token)return;
+   if(latestSide)stopInbox(latestSide.time);
+   latestSide=null;
+   // An existing local conversation owns its own arrival sequence.
+   if(rows.some(t=>!t.inbound&&t.account===account&&t.thread?.id===side.thread&&
+     (!side.proof||!t.thread.proof||t.thread.proof===side.proof)))return;
+   latestSide=rows.findLast(t=>t.inbound&&t.account===account&&t.sideThread===side.thread&&t.cursor===side.anchor)||
+     {inbound:true,account,sideThread:side.thread,cursor:side.anchor,time:nextTurnTime(),
+      attachments:[],kind:'chat',prompt:'',params:{},events:[],replyFormat:3};
+   if(!rows.includes(latestSide))while(inboxes.has(latestSide.time))latestSide.time++;
+   listen(latestSide,side.token)
+ }
  function listen(r,token,revision=0){
    if(typeof token!=='string'||!/^[\w-]{24,64}$/.test(token)||!r.account)return;
    stopInbox(r.time);
@@ -1765,7 +1783,7 @@
        // Never consume a revision before the stream has committed this turn.
        if(activeTurn===r||!loaded){continuePolling();return}
        if(data.closed||data.account!==r.account||watch.account!==r.account||
-          data.thread&&r.thread?.id&&data.thread!==r.thread.id||(!rows.includes(r)&&r!==mainTurn)){
+          data.thread&&r.thread?.id&&data.thread!==r.thread.id||(r.sideThread&&data.thread!==r.sideThread)||(!rows.includes(r)&&r!==mainTurn&&r!==latestSide)){
          if(r===currentTurn()||r===mainTurn){primary='等待重连';showOwner(r.account,primary)}
          stopInbox(r.time);
          if(rows.includes(r)&&r.thread&&(pendingVideo(r)||/^(进行中|In progress)$/i.test(r.nativeState))){
@@ -1792,12 +1810,18 @@
        if(r===currentTurn()||r===mainTurn){primary=data.online?'正在连接':'正在核对连接';health()}
        if(data.revision>watch.revision){
          const change=data.changes;
-         if(r===mainTurn&&!rows.includes(r)){
+         if(r===mainTurn&&change.side)listenSide(r.account,change.side);
+         if(r===mainTurn&&change.schedules){
+           watch.schedules=change.schedules;redraw()
+         }
+         if((r===mainTurn||r===latestSide)&&!rows.includes(r)){
            if(!change.bubbles?.length&&!change.widgets?.length&&!change.videos?.length&&!change.assets?.length){
              watch.revision=data.revision;continuePolling();return
            }
            if(rows.at(-1)?.time>=r.time){
-             inboxes.delete(r.time);r.time=nextTurnTime();inboxes.set(r.time,watch)
+             inboxes.delete(r.time);r.time=nextTurnTime();
+             while(inboxes.has(r.time))r.time++;
+             inboxes.set(r.time,watch)
            }
            rows.push(r);q('.mc-empty')?.remove()
          }
@@ -1806,7 +1830,7 @@
            return
          }
          if(change.proof&&r.thread?.proof&&change.proof!==r.thread.proof){stopInbox(r.time);showOwner('','会话已变更');return}
-         if(change.thread)bindThread(r,data.account,change.thread,change.proof);
+         if(change.thread&&!r.sideThread)bindThread(r,data.account,change.thread,change.proof);
          const rejoined=interrupted(r)&&!!(change.bubbles?.length||change.videos?.length||change.task);
          if(rejoined)clearInterruption(r);
          const unconfirmed=deliveryEnded(r);
@@ -2327,7 +2351,7 @@
  const remoteTimelines=new WeakMap();
  function allTasks(){
    const server=new Map(remote.map(t=>[t.id,t]));
-   const items=rows.map(r=>{
+   const items=rows.filter(r=>!r.sideThread||r.nativeTitle||r.taskId).map(r=>{
      const id=r.taskId||r.job?.id,t=server.get(id);
      if(id)server.delete(id);
      return timeline(r,t)
@@ -2831,6 +2855,144 @@
  detail.onclose=()=>{detail.querySelectorAll('audio,video').forEach(m=>m.pause());activeId='';detailVersion='';detail.replaceChildren()};
  let listVersion='',taskTargets=[];
  const lookup=/查阅|查找资料|核查|核实|详查|调研|搜索|检索|上网|网页|web search|research|browsing/i;
+ const scheduleFeed=()=>inboxes.get(mainTurn?.time);
+ function scheduleRow(item,open){
+   const b=button(item.title,open),icon=node('span','mc-bell'),copy=node('span');
+   b.className='mc-booking';icon.append(glyph('bell'));
+   copy.append(node('strong','',item.title));
+   for(const [i,s] of item.lines.entries())copy.append(node('span',i===0&&item.lines.length>1?'soon':'',s));
+   b.replaceChildren(icon,copy);return b
+ }
+ function scheduleList(w){
+   const {heading,rows,more}=w.schedules;
+   const block=node('section','mc-bookings'),content=node('div');
+   const fold=button(heading,()=>{
+     w.folded=!w.folded;fold.ariaExpanded=String(!w.folded);content.hidden=!!w.folded
+   });
+   fold.className='mc-day';fold.append(glyph('chevron'));
+   fold.ariaExpanded=String(!w.folded);content.hidden=!!w.folded;
+   for(const item of rows)content.append(scheduleRow(item,()=>openSchedule(w,{title:item.title})));
+   if(more){
+     const all=button(more,()=>openSchedule(w,{}));all.className='mc-all-bookings';content.append(all)
+   }
+   block.append(fold,content);return block
+ }
+ function scheduleCard(card,r){
+   const el=node('section','mc-book-card'),head=node('div'),text=node('div'),icon=node('span','mc-calendar');
+   icon.append(glyph('clockHands'));text.append(node('strong','',card.title),node('span','',card.lines[0]));
+   head.append(icon,text);el.append(head);
+   for(const line of card.lines.slice(1))el.append(node('p','',line));
+   const view=button(card.label,()=>{
+     const w=inboxes.get(r?.time);
+     if(!w||w.account!==r?.account||!card.message)return warn('工作台 · 请连接原账号并从任务动态查看预定任务。');
+     return openSchedule(w,{title:card.title,message:card.message})
+   });
+   view.disabled=!!card.disabled;el.append(view);return el
+ }
+ async function openSchedule(w,target){
+   const valid=()=>w&&w.account===(chosen||currentTurn()?.account)&&inboxes.get(w.row.time)===w;
+   if(!valid())return warn('工作台 · 请重新连接任务所属账号。');
+   schedulePopup?.close();
+   const d=schedulePopup=node('dialog','mc-book-dialog'),body=node('div'),error=node('div','mc-book-error');
+   const close=button('关闭',()=>d.close(),'close');close.className='mc-book-close';
+   d.ariaLabel=target.title||'预定任务';error.setAttribute('role','status');
+   let session='',revision=0,timer,pending=false,ended=false;
+   const post=params=>api('/studio-chat/schedules',{method:'POST',body:JSON.stringify({
+     account:w.account,token:w.token,session,revision,...params
+   }),signal:AbortSignal.timeout(41000)});
+   function release(){
+     if(session&&!ended){ended=true;post({action:'close'}).catch(()=>{})}
+   }
+   d.onclose=()=>{
+     clearTimeout(timer);release();d.remove();if(schedulePopup===d)schedulePopup=null
+   };
+   body.textContent='正在读取 Muse 预定任务…';
+   d.append(close,body,error);root.append(d);d.showModal();
+   function action(c,cls='',icon){
+     const b=button(c.label||c.title||'切换任务状态',()=>request(c),icon);
+     b.className='mc-book-'+(cls||c.kind);b.dataset.control=c.id;b.disabled=c.disabled;
+     return b
+   }
+   function paint(v){
+     const focused=d.contains(document.activeElement)?document.activeElement.dataset.control:null;
+     const y=d.scrollTop;
+     body.replaceChildren();
+     if(v.badge)body.append(node('span','mc-book-badge',v.badge));
+     if(v.title)body.append(node('h2','',v.title));
+     if(v.description)body.append(node('p','mc-book-date',v.description));
+     for(const s of v.notes||[])body.append(node('p','mc-book-note',s));
+     if(v.toggle){
+       const sw=action(v.toggle,'switch');sw.setAttribute('role','switch');sw.ariaChecked=String(v.checked);
+       sw.textContent='';body.append(sw)
+     }
+     for(const row of v.rows||[])body.append(scheduleRow(row,()=>request(row)));
+     if(v.permissions){
+       const b=action(v.permissions);b.append(glyph('chevron'));body.append(b)
+     }
+     if(v.history){
+       const b=action(v.history);b.ariaExpanded=String(v.expanded);b.append(glyph('chevron'));body.append(b);
+       if(v.expanded&&v.runs){
+         const runs=node('div','mc-book-runs');
+         if(!v.records?.length)runs.textContent=v.runs;
+         else for(const item of v.records){
+           const line=node('div'),dot=node('i');dot.style.backgroundColor=item.color;
+           line.append(dot,node('span','',item.label),node('time','',item.time));runs.append(line)
+         }
+         body.append(runs)
+       }
+     }
+     if(v.back)body.prepend(action(v.back,'back','chevron'));
+     if(v.section)body.append(node('p','mc-book-date',v.section));
+     for(const c of v.entries||[]){
+       if(!c.id){body.append(node('p','',c.label));continue}
+       const b=action(c,'permissions');
+       if(c.title)b.prepend(node('span','',c.title));else b.append(glyph('chevron'));
+       body.append(b);
+       for(const option of c.options||[])body.append(action(option,'option'))
+     }
+     if(v.body)body.append(node('p','',v.body));
+     if(v.actions?.length){
+       const foot=node('div','mc-book-actions');
+       for(const c of v.actions)foot.append(action(c));
+       body.append(foot)
+     }
+     if(focused)Array.from(body.querySelectorAll('button')).find(b=>b.dataset.control===focused)?.focus({preventScroll:true});
+     d.scrollTop=y
+   }
+   async function request(c=null){
+     if(!valid()){d.close();return}
+     if(pending||ended||!d.open)return;
+     if(c?.kind==='edit'&&(busy||voice||input.value||refs.length||quote)){
+       error.textContent='工作台 · 请先处理当前输入或等待当前发送结束。';return
+     }
+     clearTimeout(timer);pending=true;error.textContent='';
+     if(c)body.inert=true;
+     try{
+       const result=await post(session?{action:c?.id||''}:target);
+       session=result.session;
+       if(!d.open||!valid()){release();d.close();return}
+       const v=result.view;
+       if(v.type==='closed'){ended=true;d.close();return}
+       if(v.type==='edit'){
+         ended=true;d.close();
+         if(busy||voice||input.value||refs.length||quote)return warn('工作台 · 输入已变化，已保留你的草稿。');
+         if(innerWidth<=850)hideSide();
+         scheduleDraft={account:w.account,prefix:v.draft};
+         mode.value='auto';tools=false;omit=true;
+         input.value=v.draft;input.dispatchEvent(new Event('input',{bubbles:true}));
+         input.focus();input.setSelectionRange(input.value.length,input.value.length);
+         return
+       }
+       if(result.revision!==revision){revision=result.revision;paint(v)}
+       if(['list','detail'].includes(v.type))timer=setTimeout(()=>request(),1800)
+     }catch(e){
+       if(!session)body.replaceChildren();
+       error.textContent='工作台 · '+e.message;
+       if(session)release()
+     }finally{pending=false;body.inert=ended}
+   }
+   await request()
+ }
  function redraw(){
    cancelAnimationFrame(redrawFrame);redrawFrame=0;
    if(root.hidden||side.hidden||root.classList.contains('with-space'))return;
@@ -2869,7 +3031,9 @@
      const stop=!!((controller||liveKey)&&item.r&&item.r===activeTurn&&(receiving||!item.done&&!item.failed));
      return [desc,icon,stop,stop&&ending,item.id,item.time,item.prompt,item.state,item.account]
    });
-   const version=JSON.stringify([mvOwners.revision,dayKey(today),tab,scope,fields]);
+   const watch=tab===0?scheduleFeed():null;
+   const bookings=watch?.account===(chosen||currentTurn()?.account)&&(!scope||watch?.account===scope)&&watch?.schedules?.heading;
+   const version=JSON.stringify([mvOwners.revision,dayKey(today),tab,scope,fields,bookings&&watch.schedules,bookings&&watch.token]);
    if(version===listVersion)return;
    const y=scroll.scrollTop;
    const focus=scroll.contains(document.activeElement)?document.activeElement.dataset:null;
@@ -2878,6 +3042,7 @@
    const anchorY=anchor?.getBoundingClientRect().top;
    scroll.replaceChildren();
    if(scope)scroll.append(button(ownerText(scope)+'   ×',()=>{scope='';redraw()}));
+   if(bookings)scroll.append(scheduleList(watch));
    for(const [index,item] of taskTargets.entries()){
      const [desc,icon,canStop]=fields[index];
      const date=new Date(item.time),day=dayKey(date);
@@ -2910,7 +3075,7 @@
        strip.append(b,stop);tasks.append(strip)
      }else tasks.append(b)
    }
-   if(!groups.size)scroll.append(node('p','mc-hint',['暂无任务','暂无待选择的回复','','暂无附件','暂无生成任务'][tab]));
+   if(!groups.size&&!bookings)scroll.append(node('p','mc-hint',['暂无任务','暂无待选择的回复','','暂无附件','暂无生成任务'][tab]));
    const control=data=>controls.get(data?.day||data?.task);
    const replacement=control(anchor?.dataset);
    scroll.scrollTop=replacement?scroll.scrollTop+replacement.getBoundingClientRect().top-anchorY:y;
@@ -3066,8 +3231,9 @@
      return el
    }catch{return}
  }
- function nativeBubble(text,layout,index){
+ function nativeBubble(text,layout,index,r){
    const card=layout.cards?.[index],parts=card?.kind==='site'?text.split('\n\n'):[];
+   if(card?.kind==='schedule'&&Array.isArray(card.lines))return scheduleCard(card,r);
    const link=parts.length?nativeLink(card.href,'mc-text mc-native mc-site-card'):null;
    let el;
    if(link){
@@ -3711,7 +3877,7 @@
    return JSON.stringify([r.account,w.target,w.options])
  }
  function nativeChoices(r,bubble,layout,index){
-   if(!Array.isArray(layout?.controls)||bubble.tagName==='A')return;
+   if(!Array.isArray(layout?.controls)||bubble.tagName==='A'||layout.cards?.[index]?.kind==='schedule')return;
    for(const w of layout.controls){
      if(w?.target!==index||!Array.isArray(w.options)||!w.options.length||
         !w.options.every(t=>typeof t==='string'&&t.trim()))continue;
@@ -3821,7 +3987,7 @@
      const notice=node('div','mc-hint',r.inboxStatus==='waiting'?'工作台 · 正在等待 Muse 返回内容':'工作台 · 接收已断开，请核对 Muse 原对话。');
      notice.setAttribute('role','status');body.append(notice);row.append(body);return row
    }
-   if(!mine&&!r.error)row.append(stamp(sent,!r.receivedAt));
+   if(!mine&&!r.error&&!r.sideThread)row.append(stamp(sent,!r.receivedAt));
    row.append(body);
    if(mine&&r.quote){
      const jump=button('↩ '+r.quote.slice(0,55),()=>locate(document.getElementById(r.anchor)));
@@ -3892,7 +4058,7 @@
    const {parts,layout}=plan;
    if(text||layout?.controls?.length){
      for(const [index,part] of parts.entries()){
-       const el=mine?node('div','mc-text',part):layout?nativeBubble(part,layout,index):
+       const el=mine?node('div','mc-text',part):layout?nativeBubble(part,layout,index,r):
          rich(part,(r.widgets||[]).flatMap(w=>w.bold||[]));
        body.append(el);
        if(!mine){nativeChoices(r,el,layout,index);group('text',[el])}
@@ -3954,7 +4120,8 @@
        heart.textContent=r.liked?'❤️':'♡';actions.append(heart);
        if(SpeechSynthesisSupported()&&text)extra.append(button('朗读',()=>{if(speechSynthesis.speaking)speechSynthesis.cancel();else speechSynthesis.speak(new SpeechSynthesisUtterance(text))}));
        const more=button('更多操作');more.textContent='•••';
-       extra.prepend(stamp(sent,!r.receivedAt));actions.append(more);popup(more,extra)
+       if(!r.sideThread)extra.prepend(stamp(sent,!r.receivedAt));
+       actions.append(more);popup(more,extra)
      }else actions.append(button('重新编辑',reedit));
      if(assets.length)actions.classList.add('keep');
      if(asset)assetTools(actions,asset,body.querySelector('video'))
@@ -4037,7 +4204,7 @@
    const history=origin&&!sameThread?[...rows.slice(0,rows.indexOf(origin)),...chain]:rows;
    for(const t of history.slice().reverse()){
      if(t.time<=r.since||messages.length>=24||budget<100)break;
-     if(t.time>=r.time)continue;
+     if(t.time>=r.time||t.sideThread)continue;
      if(t.error&&!t.stopped)continue;
      if(t.stopped)previousAccount??=t.account||'';
      // A pending media card still belongs to its account. It is not a reply
@@ -4089,6 +4256,13 @@
        body.previous_account=temporary;
        delete body.previous_thread;delete body.previous_send;delete body.previous_proof
      }
+   }
+   if(r.scheduleAccount){
+     body.messages=[{role:'user',content:r.instruction}];
+     body.schedule_account=r.scheduleAccount;
+     body.previous_account=body.temporary_account=r.scheduleAccount;
+     body.detached=true;
+     delete body.previous_thread;delete body.previous_send;delete body.previous_proof
    }
    const res=await request('/studio-chat/turn',{method:'POST',signal,body:JSON.stringify(body)});
    if(!res.ok){
@@ -4319,7 +4493,7 @@
            live.hidden=!r.partial&&!!r.output;
            const plan=replyPlan(r),groups=new Map();
            const texts=plan.parts.map((part,i)=>{
-             const el=plan.layout&&(part||plan.layout.controls?.length)?nativeBubble(part,plan.layout,i):
+             const el=plan.layout&&(part||plan.layout.controls?.length)?nativeBubble(part,plan.layout,i,r):
                node('div','mc-text',part||r.work||'正在接续任务');
              nativeChoices(r,el,plan.layout,i);
              return {nodes:[el]}
@@ -4418,6 +4592,7 @@
      if(controller||liveKey)return stopChat();
      return
    }
+   if(scheduleDraft&&scheduleDraft.account!==(chosen||currentTurn()?.account))return warn('工作台 · 请切回此定时任务的原账号。');
    const prompt=input.value.trim()?input.value:'';
    if(!prompt&&!refs.length&&!quote?.asset){
      if(canDictate)return voiceInput();
@@ -4440,6 +4615,7 @@
    const instruction=current&&history.length?history.join('\n')+'\n当前要求（优先）：'+current:current;
    const r={since,preset:k,time:nextTurnTime(),previousTime:rows.at(-1)?.time,
      prompt,kind:'chat',params,attachments,quote:quote?.text,anchor:quote?.anchor,instruction};
+   if(scheduleDraft){r.scheduleAccount=scheduleDraft.account;r.instruction=prompt;scheduleDraft=null}
    rows.push(r);start(r);const pending=node('div','mc-row');list.append(pending);
    input.value='';mode.value='auto';omit=false;ratio.value='';sec.value='';refs=[];quote=null;tools=false;tray();bottom();
    await run(r,pending)

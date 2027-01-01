@@ -971,3 +971,62 @@ body:has(#operations:not([hidden]) .mc:not([hidden])){background:#fbfbfb}
 #operations .mc .mc-scheduled .mc-detail-head strong{font-size:16px;line-height:22px}
 .mc-schedule-body{padding:16px 24px;white-space:pre-wrap;overflow-wrap:anywhere;line-height:20px}
 #operations .mc .mc-schedule-note{padding:12px 24px 18px;color:var(--muted);background:var(--rail);font-size:12px;line-height:18px;margin:0}
+
+/* Muse navigation card, activity group and scheduled-task surface. */
+#operations .mc :is(.mc-book-dialog,.mc-book-card,.mc-bookings){
+ --book-ink:#111214;--book-muted:#65686c;--book-bg:#fcfcfc;--book-fill:#f2f3f4;
+ --book-action:#005abf;--book-button:#eee;--book-danger:#e41e37;--book-close:#fff;
+ color:var(--book-ink);font:400 14px/20px "Segoe UI","Microsoft YaHei UI",sans-serif;overflow-wrap:anywhere
+}
+:root[data-theme=dark] #operations .mc :is(.mc-book-dialog,.mc-book-card,.mc-bookings){
+ --book-ink:#fafafa;--book-muted:#979a9f;--book-bg:#27282a;--book-fill:#343537;
+ --book-action:#168ffa;--book-button:#515355;--book-danger:#ff4358;--book-close:#343537
+}
+#operations .mc .mc-book-card{width:359px;max-width:100%;background:var(--bubble);padding:14px;border-radius:22px;display:grid;gap:12px;box-sizing:border-box}
+.mc-book-card>div{display:flex;gap:12px;align-items:center;min-height:44px}
+.mc-book-card strong{font-size:14px;line-height:20px;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;font-weight:650}
+.mc-book-card strong+span{display:block;color:var(--book-muted);font-size:12px;line-height:16px}
+#operations .mc .mc-book-card p{margin:0;font:inherit;white-space:pre-wrap;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}
+#operations .mc .mc-book-card button{height:36px;background:var(--book-button);font-size:14px;font-weight:500}
+.mc-calendar{position:relative;width:36px;height:30px;margin:0 2px;flex:none;border-radius:5px;background:#fff;box-shadow:inset 0 6px #eceef0,0 1px 3px #0002}
+.mc-calendar:before{content:"";position:absolute;inset:9px 3px 3px;background:radial-gradient(circle,#888 1px,transparent 1.3px) 0 0/6px 6px}
+.mc-calendar svg{position:absolute;bottom:-4px;right:-4px;border-radius:50%;background:#fab000;color:#774900}
+.mc-calendar path{stroke-width:2}
+.mc-bookings{padding-bottom:16px}
+#operations .mc .mc-bookings .mc-day{height:36px;font-size:16px}
+#operations .mc button.mc-booking{display:flex;align-items:start;gap:8px;text-align:left;justify-content:start;width:calc(100% + 16px);padding:8px;margin-inline:-8px;border-radius:10px;white-space:normal}
+.mc-bell{flex:none;width:40px;height:40px;background:var(--book-fill);color:var(--book-muted);display:grid;place-items:center;border-radius:12px}
+.mc-bell svg{width:20px;height:20px}
+.mc-booking>span+span{min-width:0;display:grid;gap:2px;font-size:12px;line-height:16px;color:var(--book-muted)}
+.mc-booking strong,.mc-booking .soon{font-size:14px;line-height:20px;color:var(--book-ink);font-weight:500}
+.mc-booking .soon{font-size:13px;line-height:18px;font-weight:400}
+#operations .mc .mc-all-bookings{width:100%;margin-top:4px;font-weight:500}
+#operations .mc dialog.mc-book-dialog{box-sizing:border-box;width:min(420px,96vw);height:fit-content;max-height:92dvh;overflow:auto;border:0;margin:auto;border-radius:32px;background:var(--book-bg);box-shadow:0 8px 42px #0002;padding:16px 24px 24px;overscroll-behavior:contain}
+#operations .mc .mc-book-dialog::backdrop{background:#0003;backdrop-filter:none}
+#operations .mc .mc-book-dialog .mc-book-close{position:absolute;top:16px;right:16px;height:28px;min-height:28px;width:28px;padding:0;box-shadow:0 2px 12px #0002;background:var(--book-close)}
+.mc-book-close svg{width:16px;height:16px}
+.mc-book-badge{display:inline-block;padding:4px 12px;font-size:13px;font-weight:700;line-height:18px;border-radius:6px;background:var(--book-ink);color:var(--book-bg)}
+#operations .mc .mc-book-dialog h2{font:650 16px/22px "Segoe UI","Microsoft YaHei UI",sans-serif;color:inherit;margin:18px 0 0;letter-spacing:normal}
+#operations .mc .mc-book-dialog h2:first-child{margin:4px 32px 16px 0}
+#operations .mc .mc-book-dialog p{margin:4px 0 0;font:inherit;white-space:pre-wrap;color:inherit}
+#operations .mc .mc-book-dialog .mc-book-date{color:var(--book-muted)}
+#operations .mc .mc-book-dialog .mc-book-permissions{width:100%;justify-content:space-between;height:auto;min-height:40px;padding:10px 12px;margin-top:16px;border-radius:10px;text-align:left;white-space:normal}
+.mc-book-permissions svg,.mc-book-history svg,.mc-book-back svg{width:14px;height:14px;color:var(--book-muted)}
+.mc-book-permissions svg{transform:rotate(-90deg)}
+.mc-book-back svg{transform:rotate(90deg)}
+#operations .mc .mc-book-dialog .mc-book-history{display:flex;color:var(--book-muted);padding:0;min-height:26px;margin-top:16px;font-size:13px}
+.mc-book-history[aria-expanded=false] svg{transform:rotate(-90deg)}
+.mc-book-runs{margin-top:4px;white-space:pre-wrap;color:var(--book-muted);font-size:12px;line-height:16px;padding:8px 0;max-height:240px;overflow:auto}
+.mc-book-runs>div{display:flex;align-items:center;gap:8px}
+.mc-book-runs i{width:8px;height:8px;border-radius:50%}
+.mc-book-runs time{margin-left:auto}
+.mc-book-actions{display:grid;gap:6px;margin-top:24px}
+#operations .mc .mc-book-actions button{width:100%;height:44px;font-size:17px;font-weight:500;background:var(--book-button)}
+#operations .mc .mc-book-actions .mc-book-edit{background:var(--book-action);color:#fff}
+#operations .mc .mc-book-actions .mc-book-delete{color:var(--book-danger);background:transparent}
+#operations .mc .mc-book-dialog :is(.mc-book-permissions,.mc-book-delete,.mc-booking):hover{background:var(--book-fill)}
+#operations .mc :is(.mc-book-actions,.mc-book-card) button:hover{filter:brightness(.93)}
+#operations .mc .mc-book-dialog .mc-book-switch{background:#999;padding:2px;width:42px;min-height:24px;justify-content:start}
+#operations .mc .mc-book-dialog .mc-book-switch[aria-checked=true]{background:var(--book-action);justify-content:end}
+.mc-book-switch:after{content:"";border-radius:50%;background:white;width:20px;height:20px}
+.mc-book-error:not(:empty){padding-top:16px;font-size:13px;color:var(--book-muted)}

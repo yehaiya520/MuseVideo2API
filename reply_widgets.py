@@ -1,5 +1,9 @@
 """Read rich replies from this app's isolated Muse chat before the turn closes."""
 import base64
+import queue
+import secrets
+from fastapi import Depends, HTTPException
+from pydantic import BaseModel, Field
 import json
 import re
 import threading
@@ -18,7 +22,16 @@ TURN_USERS = r"""(keys=>{
  // Main chat has no thread ID or local send. Only take nodes following
  // the native message present when this account first connected.
  if(keys.length===1&&typeof keys[0]?.after==='string'){
-   if(location.origin!=='https://muse.ai'||location.pathname!=='/')return null;
+   if(location.origin!=='https://muse.ai')return null;
+   if(keys[0].side){
+     if(location.pathname!=='/thread/'+keys[0].side)return null;
+     const messages=[...document.querySelectorAll('[data-message-id][data-message-role]')].filter(n=>
+       !n.closest('aside,nav,dialog,[role=dialog],[hidden],[aria-hidden=true],[data-testid^=hatch-status-panel],[data-testid^=hatch-side-chats]'));
+     if(messages.findLast(n=>n.dataset.messageRole==='user')?.dataset.messageId!==keys[0].user)return null;
+     const pos=messages.findIndex(n=>n.dataset.messageId===keys[0].after);
+     return pos>=0?[messages[pos]]:null
+   }
+   if(location.pathname!=='/')return null;
    const anchor=keys[0].after?[...document.querySelectorAll('[data-message-id]')]
      .find(el=>el.dataset.messageId===keys[0].after):document.head;
    return anchor?[anchor]:null
@@ -58,7 +71,7 @@ CHOICE_GROUP = r"""
 function choiceGroup(el){
   const selector='button,[role=button],[role=radio],[data-testid*="quick-reply"],[data-testid*="suggestion"]';
   const buttons=[...el.querySelectorAll(selector)].filter(b=>
-    !b.querySelector(selector)&&!b.closest('pre,code,a,form,[role=toolbar],[hidden],[aria-hidden=true],[data-pel-click="text_with_button_click"]')&&
+    !b.querySelector(selector)&&!b.closest('pre,code,a,form,[role=toolbar],[hidden],[aria-hidden=true],[data-pel-click="text_with_button_click"],[data-pel-click="navigation_widget_click"]')&&
     b.getClientRects().length&&getComputedStyle(b).visibility==='visible'&&b.innerText?.trim());
   if(!buttons.length)return null;
   const group={options:buttons.map(b=>b.innerText.trim())};
@@ -440,9 +453,10 @@ STATUS = r"""((prompt,started,open,title,seen,canOpen,reading)=>{
    // no clicking permission, run, toggle or delete controls during polling.
    if(/^(已定时|Scheduled)$/i.test(state)){
      const toggle=dialog.querySelector('[role=switch][aria-checked]');
-     if(!toggle?.getClientRects().length||toggle.closest('[hidden],[aria-hidden=true]')||
+     const native=dialog.querySelector('[data-pel-impression=scheduled_task_detail_impression]');
+     if(!native&&(!toggle?.getClientRects().length||toggle.closest('[hidden],[aria-hidden=true]'))||
         !headings.some(h=>h.innerText.trim()===title)||lines[1]!==title)return out;
-     return {...out,task_state:state,schedule:{enabled:toggle.getAttribute('aria-checked')==='true',
+     return {...out,task_state:state,schedule:{...(toggle?{enabled:toggle.getAttribute('aria-checked')==='true'}:{}),
        body:lines.slice(2).join('\n').trim()}}
    }
    if(!compact(taskHeading?.innerText||dialog.innerText).includes(compact(title)))return out;
@@ -1178,3 +1192,316 @@ class Monitor:
                 page.js("""document.querySelector('[data-testid="hatch-composer-stop-button"]')?.click()""",timeout=2)
         except Exception:
             pass
+
+
+# Muse owns all scheduling and timekeeping. This adapter projects visible controls.
+SCHEDULE_CARD = r"""
+function scheduleCard(el){
+ const box=el.querySelector('section[data-pel-impression=navigation_widget_impression]');
+ const action=box?.querySelector('button[data-pel-click=navigation_widget_click]');
+ const title=box?.querySelector('h3')?.innerText.trim(), label=action?.innerText.trim();
+ const lines=box?[...box.querySelectorAll('p')].map(n=>n.innerText):[];
+ if(!title||!action?.getClientRects().length||!lines.length||
+    !/^(定时任务|预定任务|排程任務|預定任務|Scheduled task)$/i.test(lines[0]))return null;
+ return {kind:'schedule',title,lines,label,disabled:action.disabled||action.ariaDisabled==='true',
+   message:box.closest('[data-message-id]')?.dataset.messageId||''}
+}
+"""
+
+SCHEDULE_READ = r"""
+const all=(s,root=document)=>[...root.querySelectorAll(s)].filter(n=>n.getClientRects().length&&
+ getComputedStyle(n).visibility!=='hidden'&&!n.closest('[hidden]'));
+const rail=all('[data-pel-impression=activity_scheduled_tasks_impression]')[0];
+const pel=(key,root)=>all('[data-pel-click="'+key+'"]',root)[0];
+const rows=root=>all('[data-pel-click=status_task_context_menu_open] button.items-start',root)
+ .map(btn=>({btn,title:btn.querySelector('span[title]')?.innerText.trim(),lines:btn.innerText.trim().split('\n').slice(1)}))
+ .filter(r=>r.title);
+function listing(){
+ if(!rail)return null;
+ const heading=rail.querySelector('[data-slot=collapsible-trigger]');
+ const more=pel('status_activity_scheduled_tasks_see_all_click',rail);
+ return {heading:heading?.innerText.trim(),more:more?.innerText.trim(),
+   rows:rows(rail).map(({title,lines})=>({title,lines}))}
+}
+"""
+SCHEDULE_RAIL = "(()=>{"+SCHEDULE_READ+r"""
+ if(location.origin!=='https://muse.ai'||!navigator.onLine)return;
+ const panel=all('[data-testid=hatch-status-panel-sliding-surface]')[0];
+ if(!panel)return;
+ const toggle=rail?.querySelector('[data-slot=collapsible-trigger][aria-expanded=false]');
+ if(toggle){toggle.click();return}
+ return listing()||{}
+})()"""
+
+# A capability represents a concrete mounted Muse control, never a selector,
+# an ordinal supplied by the client, or a guessed task derived from a prompt.
+SCHEDULE_SURFACE = "((arg)=>{"+SCHEDULE_READ+r"""
+ if(location.origin!=='https://muse.ai'||!navigator.onLine)return null;
+ const last=s=>all(s).filter(n=>!n.closest('[aria-hidden=true],[data-state=closed][role=dialog]')).at(-1);
+ const dlg=all('[role=alertdialog],[role=dialog]').filter(n=>n.dataset.state!=='closed').at(-1);
+ const top=last('[role=menu]');
+ const registry=window.__mvScheduleButtons??=new WeakMap();
+ let hit=null;
+ function control(el,kind,label=el?.innerText.trim()){
+   if(!el)return null;
+   const disabled=!!el.disabled||el.ariaDisabled==='true'||el.getAttribute('aria-busy')==='true';
+   if(!registry.has(el))registry.set(el,crypto.randomUUID());
+   const id=registry.get(el);
+   if(!disabled&&id===arg.id&&kind===arg.kind&&label===arg.label)hit=el;
+   return {id,kind,label,disabled}
+ }
+ function view(){
+   if(!dlg){
+     if(arg.message){
+       const cards=all('[data-message-role=assistant] section[data-pel-impression=navigation_widget_impression]')
+        .filter(n=>n.closest('[data-message-id]').dataset.messageId===arg.message&&n.querySelector('h3')?.innerText.trim()===arg.title);
+       if(cards.length===1)return {entry:control(pel('navigation_widget_click',cards[0]),'open')};
+       return null
+     }
+     if(!rail)return null;
+     const matches=rows(rail).filter(r=>r.title===arg.title);
+     if(arg.title&&matches.length!==1)return null;
+     return {entry:arg.title?control(matches[0].btn,'open'):control(pel('status_activity_scheduled_tasks_see_all_click',rail),'all')}
+   }
+   const title=dlg.querySelector('[data-slot=dialog-title],h2')?.innerText.trim();
+   const detail=dlg.querySelector('[data-pel-impression=scheduled_task_detail_impression]');
+   const list=dlg.querySelector('[data-pel-impression=scheduled_tasks_panel_impression]');
+   if(list)return {type:'list',title,rows:rows(list).map(r=>({...control(r.btn,'open'),title:r.title,lines:r.lines}))};
+   if(detail&&title){
+     const action=(key,kind)=>control(pel('status_task_'+key+'_click',dlg),kind);
+     const history=pel('status_task_run_history_toggle_click',dlg);
+     const toggle=all('[role=switch][aria-checked]',dlg)[0];
+     const description=dlg.querySelector('[data-slot=dialog-description]')?.innerText;
+     const lines=dlg.innerText.split('\n').map(t=>t.trim()).filter(Boolean);
+     const permissions=action('manage_permissions','permissions');
+     const end=lines.indexOf(permissions?.label||history?.innerText);
+     return {type:'detail',title,badge:lines[0],description,notes:end>1?lines.slice(2,end).filter(s=>s!==description):[],
+       toggle:control(toggle,'toggle'),checked:toggle?.ariaChecked==='true',permissions,
+       history:control(history,'history'),expanded:history?.ariaExpanded==='true',
+       runs:history?.nextElementSibling?.innerText||'',
+       records:history?.nextElementSibling?all('span[aria-hidden=true].rounded-full',history.nextElementSibling)
+         .map(dot=>({color:getComputedStyle(dot).backgroundColor,label:dot.nextElementSibling?.innerText.replace(/\n/g,' '),
+             time:dot.parentElement.lastElementChild.innerText})):[],
+       actions:[action('edit','edit'),action('run_now','run'),action('delete','delete')].filter(Boolean)}
+   }
+
+   if(arg.permission){
+     const headings=all('h2',dlg).slice(1).map(n=>n.innerText.trim());
+     if(!headings.length||headings[0]!==arg.permission)return null;
+     const cells=all('[data-slot=list-cell]',dlg);
+     const back=all('button[aria-label="返回"],button[aria-label="Back"]',dlg)[0];
+     const entries=cells.map(el=>{
+       if(el.matches('[role=button]'))return control(el,'connector');
+       const trigger=el.querySelector('button[aria-haspopup=menu]');
+       if(!trigger)return {label:el.innerText};
+       return {...control(trigger,'options'),title:el.ariaLabel||el.innerText.split('\n')[0],
+         options:top&&top.getAttribute('aria-labelledby')===trigger.id?
+          all('[role=menuitem],[role=menuitemradio]',top).map(n=>control(n,'permission')):[]}
+     });
+     return {type:'permissions',title:headings[0],section:headings[1],entries,
+        back:back&&control(back,'back',back.ariaLabel)}
+   }
+   if(arg.confirm){
+     return {type:'confirm',title,body:dlg.innerText,actions:all('button',dlg)
+       .filter(n=>/^(确认删除|删除|取消|Delete|Cancel|确认|Confirm)$/i.test(n.innerText.trim()))
+       .map(n=>control(n,'confirm'))}
+   }
+   return null
+ }
+ const data=view();
+ if(!arg.id)return data;
+ if(!hit||!hit.isConnected||!data||data.type==='detail'&&
+    (data.title!==arg.expected||data.description!==arg.date)||
+    hit.closest('[inert],[aria-hidden=true]'))return null;
+ if(arg.kind==='options')hit.dispatchEvent(new PointerEvent('pointerdown',{button:0,bubbles:true,pointerType:'mouse'}));
+ else hit.click();
+ return true
+})"""
+
+
+class ScheduleRequest(BaseModel):
+    token: str = Field(min_length=24,max_length=64)
+    account: str = Field(min_length=1,max_length=256)
+    title: str = Field(default='',max_length=1024)
+    message: str = Field(default='',pattern=r'^[a-zA-Z0-9_-]{0,200}$')
+    session: str = Field(default='',max_length=64)
+    action: str = Field(default='',max_length=64)
+    revision: int = Field(default=0,ge=0)
+
+
+def schedule_controls(view):
+    if isinstance(view,dict):
+        if view.get('id') and view.get('kind') and not view.get('disabled'):
+            yield {k:view[k] for k in ('id','kind','label')}
+        for value in view.values():
+            yield from schedule_controls(value)
+    elif isinstance(view,list):
+        for item in view:
+            yield from schedule_controls(item)
+
+
+class SchedulePanel:
+    """One private view for explicit interactions. Modals hide chat from the
+    accessibility tree, so never put them on the passive delivery page."""
+    def __init__(self,api,listener):
+        self.api=api
+        self.listener=listener
+        self.id=secrets.token_urlsafe(24)
+        self.jobs=queue.Queue(maxsize=1)
+        self.stop=threading.Event()
+        self.revision=0
+        self.view={}
+        self.context={}
+
+    def active(self):
+        w=self.listener
+        return (not self.stop.is_set() and not w.closed.is_set() and not w.moved and
+                time.monotonic()-w.verified_at<12 and self.api.engine.current_acc_id==w.account and
+                (self.api.store.get_account(w.account) or {'enabled':False}).get('enabled',True))
+
+    def surface(self,**fields):
+        arg=json.dumps({**self.context,**fields})
+        return self.api.engine.page.js(SCHEDULE_SURFACE+'('+arg+')',timeout=3)
+
+    def wait(self,read,seconds=6):
+        until=time.monotonic()+seconds
+        while self.active() and time.monotonic()<until:
+            result=read()
+            if result:return result
+            self.stop.wait(.16)
+        raise ValueError()
+
+    def show(self,view):
+        if self.view!=view:
+            self.revision+=1
+            self.view=view
+        return dict(session=self.id,revision=self.revision,view=view)
+
+    def open(self,req):
+        engine=self.api.engine
+        acc=self.api.ACCOUNT_POOL.acquire(account_id=req.account,record_use=False,timeout=4)
+        try:
+            if acc['id']!=req.account or not acc.get('enabled',True):raise ValueError()
+            self.api._bind_account_proxy(acc)
+            engine.start()
+            engine.ensure_page(acc['cookies'],acc.get('cookies_exp'),account_id=req.account)
+        finally:
+            self.api.ACCOUNT_POOL.release(acc['id'])
+        if not self.active():raise ValueError()
+        if req.message:
+            path='/'
+            if self.listener.thread:
+                if not re.fullmatch('[a-zA-Z0-9_-]{1,160}',self.listener.thread):raise ValueError()
+                path='/thread/'+self.listener.thread
+            engine.page.send('Page.navigate',{'url':'https://muse.ai'+path})
+            self.wait(lambda:engine.page.js('location.pathname==='+json.dumps(path),timeout=2),12)
+        if not engine._wait_ws_ready(engine.page,timeout=12):raise ValueError()
+        self.context=dict(title=req.title,message=req.message)
+        entry=self.wait(lambda:(self.surface() or {}).get('entry'),8)
+        return self.click(entry)
+
+    def click(self,control):
+        page=self.api.engine.page
+        current=self.view
+        kind=control['kind']
+        if not self.active() or self.surface(**control,expected=current.get('title'),
+                date=current.get('description')) is not True:raise ValueError()
+        self.revision+=1
+        if kind=='edit':
+            draft=self.wait(lambda:page.js("document.querySelector('textarea')?.value||''",timeout=2))
+            return self.show(dict(type='edit',draft=draft))
+        if kind=='permissions':
+            self.context['permission']=current['title']
+            self.context['root']=current['title']
+        if kind=='connector':self.context['permission']=control['label'].split('\n')[0]
+        if kind=='back':self.context['permission']=self.context['root']
+        if kind in ('delete','run'):self.context['confirm']=True
+        def read():
+            view=self.surface()
+            if not isinstance(view,dict) or not view.get('type'):return
+            if kind=='open' and view['type']!='detail':return
+            if kind=='all' and view['type']!='list':return
+            if kind in ('permissions','connector','back') and (view['type']!='permissions' or not view['entries']):return
+            if kind in ('toggle','history','options','permission') and view==current:return
+            return view
+        self.stop.wait(.3)
+        if kind in ('run','delete','confirm','back'):
+            # Closing a surface is not proof of a successful write.
+            result=read()
+            if result is None:return self.show(dict(type='closed'))
+            return self.show(result)
+        return self.show(self.wait(read))
+
+    def handle(self,req):
+        if not req.session:return self.open(req)
+        if not self.active() or req.session!=self.id:raise ValueError()
+        if not req.action:
+            view=self.surface()
+            if not isinstance(view,dict) or not view.get('type'):return self.show(dict(type='closed'))
+            return self.show(view)
+        if req.revision!=self.revision:raise ValueError()
+        item=next((v for v in schedule_controls(self.view) if v['id']==req.action),None)
+        if not item:raise ValueError()
+        return self.click(item)
+
+    def run(self):
+        try:
+            idle=time.monotonic()
+            while not self.stop.is_set() and not self.listener.closed.is_set() and time.monotonic()-idle<90:
+                try:req,reply=self.jobs.get(timeout=.5)
+                except queue.Empty:continue
+                try:result=self.handle(req)
+                except Exception:
+                    reply.put(None)
+                    return
+                reply.put(result)
+                if result['view']['type'] in ('edit','closed'):return
+                idle=time.monotonic()
+        finally:
+            self.stop.set()
+            try:self.api.engine.close_current_page()
+            finally:self.api._clear_account_proxy()
+
+
+def install_schedules(api,inboxes):
+    lock=threading.Lock()
+
+    @api.app.post('/studio-chat/schedules',include_in_schema=False)
+    def schedules(body:ScheduleRequest,_=Depends(api.auth)):
+        with lock:
+            w=inboxes.get(body.token)
+            if (not w or w.account!=body.account or w.closed.is_set() or w.moved or
+                    time.monotonic()-w.verified_at>=12):
+                raise HTTPException(409,'请重新连接此任务所属的 Muse 账号。')
+            panel=getattr(w,'schedule_panel',None)
+            if not body.session:
+                if body.action:raise HTTPException(400,'请先打开任务。')
+                if body.message:
+                    cards=((w.snapshot or {}).get('layout') or {}).get('cards') or []
+                    if not any(c and c.get('kind')=='schedule' and c.get('message')==body.message
+                               and c.get('title')==body.title for c in cards):
+                        raise HTTPException(409,'请在原会话中重新打开定时任务。')
+                elif w.cursor is not None:
+                    rail=w.update.get('schedules') or {}
+                    count=sum(r.get('title')==body.title for r in rail.get('rows',[]))
+                    if not (count==1 if body.title else rail.get('more')):
+                        raise HTTPException(409,'请从「查看所有预定任务」核对目标任务。')
+                else:raise HTTPException(409,'请从当前连接的账号打开任务。')
+                if panel:panel.stop.set()
+                panel=w.schedule_panel=SchedulePanel(api,w)
+                threading.Thread(target=panel.run,daemon=True).start()
+            elif not panel or body.session!=panel.id or panel.stop.is_set():
+                raise HTTPException(409,'任务面板已关闭，请重新打开。')
+            if body.action=='close':
+                panel.stop.set()
+                return {'closed':True}
+            reply=queue.Queue()
+            try:panel.jobs.put_nowait((body,reply))
+            except queue.Full:raise HTTPException(409,'正在核对 Muse 任务。')
+        try:result=reply.get(timeout=36)
+        except queue.Empty:
+            panel.stop.set()
+            result=None
+        if not result or w.closed.is_set() or w.moved or panel is not w.schedule_panel:
+            raise HTTPException(409,'暂未能确认操作结果，请重新打开并核对 Muse 任务状态。')
+        return result

@@ -15,6 +15,7 @@ from contextvars import ContextVar
 import time
 from fastapi import Depends, HTTPException
 from pydantic import BaseModel, Field
+from reply_widgets import SCHEDULE_CARD, SCHEDULE_RAIL, install_schedules
 from reply_widgets import collect, Monitor, TURN_USERS, USER_SELECTORS, CHOICE_GROUP
 from delivery import FILE_GROUPS, USER_GAPS, Receipt, message_key, read_receipts
 
@@ -169,6 +170,7 @@ class Upload(BaseModel):
 
 
 class NativeTurn(BaseModel):
+    schedule_account: str = Field(default="",max_length=256)
     temporary_account: str = Field(default="",max_length=256)
     previous_account: str = Field(default='',max_length=256)
     delivery_id: str = Field(default='',pattern=r'^(?:[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})?$')
@@ -794,6 +796,7 @@ REPLY_SNAPSHOT = (r"""((keys,moodsOnly=false)=>{
    return result
  }
  __CHOICE__
+ __SCHEDULE__
  const texts=[],styles=[],choices=[],controls=[],corners=[],linkCards=[],nodes=[],seen={image:[],video:[]};
  function entry(el,kind,index){
    nodes.push({el,kind,index})
@@ -808,14 +811,14 @@ REPLY_SNAPSHOT = (r"""((keys,moodsOnly=false)=>{
    if(text||group){
      entry(el,'text',texts.length);
      texts.push(text);styles.push(marks(el,text));
-     let card=null;
+     let card=scheduleCard(el);
      if(el.matches('a[href]')){
        try{
          const u=new URL(el.href);
          if(['https:','http:'].includes(u.protocol)&&!u.username&&!u.password&&u.href.length<=4096)
            card={kind:'site',href:u.href}
        }catch{}
-     }else{
+     }else if(!card){
        // A platform action (e.g. plan upgrade) is not a quick reply.
        const actions=[...el.querySelectorAll('button[data-pel-click="text_with_button_click"]')].filter(owned);
        const labels=actions.map(x=>x.innerText.trim()).filter(Boolean);
@@ -856,10 +859,11 @@ REPLY_SNAPSHOT = (r"""((keys,moodsOnly=false)=>{
    const row=el.closest('[data-message-id][data-message-role=assistant]');
    if(!row||visited.has(row)||kind==='follow')continue;
    visited.add(row);
-   const prev=row.previousElementSibling;
+   let prev=row.previousElementSibling;
+   if(visited.size===1&&keys[0]?.side&&prev===users[0])prev=prev.previousElementSibling;
    if(!prev||prev.hasAttribute('data-message-id'))continue;
    const label=prev.innerText?.trim();
-   if(visited.size>1&&label?.length<=48&&/\d{1,2}:\d{2}/.test(label)&&!prev.querySelector('button,a,img'))
+   if((visited.size>1||keys[0]?.side)&&label?.length<=48&&/\d{1,2}:\d{2}/.test(label)&&!prev.querySelector('button,a,img'))
      stamps.push([i,label])
  }
  if(stamps.length)layout.stamps=stamps;
@@ -868,7 +872,7 @@ REPLY_SNAPSHOT = (r"""((keys,moodsOnly=false)=>{
     [n.dataset.testid,n.innerText,n.disabled,n.ariaDisabled,n.querySelector('[data-testid^="hatch-chat-file-card-"]')?.dataset.testid]);
  return {...binding,texts,layout,videoKeys:seen.video.map(v=>({src:v.src,poster:v.cover})),moods:reactions,images:signature('[data-testid^="hatch-chat-attachment-presentation-image"] img,img[data-testid^="hatch-chat-attachment-presentation-image"]'),
          widgets:signature('[data-testid^="hatch-chat-attachment-presentation-file"],[data-testid^="hatch-chat-attachment-presentation-audio"],[class*=hatch-agent-bubble-bg][role=button]:has(img)').concat(controls)};
-})""".replace('__USERS__',TURN_USERS).replace('__CHOICE__',CHOICE_GROUP).replace('__BODY__',CLEAN.split('var nonEmpty')[0]))
+})""".replace('__USERS__',TURN_USERS).replace('__CHOICE__',CHOICE_GROUP).replace('__SCHEDULE__',SCHEDULE_CARD).replace('__BODY__',CLEAN.split('var nonEmpty')[0]))
 
 
 def reply_snapshot(page,keys,*,moods_only=False):
@@ -1044,6 +1048,7 @@ class Inbox:
         self.revision=0
         self.changed_at={}
         self.next_task=0
+        self.next_schedules=0
         self.active=time.monotonic()
         self.closed=threading.Event()
         self.lock=threading.Lock()
@@ -1149,7 +1154,7 @@ class Inbox:
             finally:
                 turn.monitor.finish(False)
         self.snapshot=snapshot
-        if change and self.delivery and not self.restored and (self.files or self.detached or (self.layout or {}).get("controls")
+        if change and self.delivery and not self.restored and (self.files or self.detached or (self.layout or {}).get("controls") or (self.layout or {}).get('cards')
                                          or markdown_refs(snapshot,self.account,self.thread)):
             self.checkpoint()
         self.publish(change)
@@ -1178,6 +1183,11 @@ class Inbox:
                 else:
                     before=self.verified_at
                     self.sample()
+                    if self.cursor is not None and self.verified_at!=before and time.monotonic()>=self.next_schedules:
+                        self.next_schedules=time.monotonic()+2
+                        schedules=api.engine.page.js(SCHEDULE_RAIL,timeout=2)
+                        if isinstance(schedules,dict) and schedules!=self.update.get('schedules'):
+                            self.publish(dict(schedules=schedules))
                     interval=6 if idle else (.65 if self.verified_at!=before else 1)
             except Exception:
                 # A temporary page read failure must not end a live subscription.
@@ -1296,7 +1306,7 @@ def chat_scheduler(api, inboxes=None):
         account_id=getattr(prompt,'preferred_account',None) or account_id
         # No caption or history can explain a file-only reply on a different
         # account. Wait for the owner instead of sending unbound originals.
-        pinned=(prompt.owner if isinstance(prompt,NativePrompt) and
+        pinned=getattr(prompt,'schedule_account','') or (prompt.owner if isinstance(prompt,NativePrompt) and
                 getattr(prompt,'previous_thread','') and not prompt.current else None)
         token=_chat_relay.set(relay)
         tried=set()
@@ -1409,7 +1419,7 @@ def chat_scheduler(api, inboxes=None):
                         if delivery_id and listener.account==aid and listener.thread:
                             listener.delivery=LateReceipt(account=aid,delivery_id=delivery_id)
                             listener.files=files
-                            if (files or (listener.layout or {}).get("controls") or stop.is_set() and listener.snapshot
+                            if (files or (listener.layout or {}).get("controls") or (listener.layout or {}).get('cards') or stop.is_set() and listener.snapshot
                                     or markdown_refs(listener.snapshot,aid,listener.thread)):
                                 listener.checkpoint()
                         with inbox_lock:
@@ -1810,6 +1820,109 @@ class ConnectRequest(LateReceipt):
     posted: list[str] = Field(default_factory=list,max_length=100)
 
 
+
+# The newest native side chat is independent of the main chat. Only the first
+# official row is eligible. Read the actual route *after* navigation and keep
+# both its thread and last user message pinned for each sample.
+LATEST_SIDE = r"""(()=>{
+ if(location.origin!=='https://muse.ai'||!navigator.onLine||document.querySelector('[role=dialog]'))return null;
+ const visible=n=>n?.getClientRects().length&&!n.closest('[hidden],[aria-hidden=true]');
+ const panel=document.querySelector('[data-testid=hatch-side-chats-panel-content]');
+ if(!visible(panel)){
+   const open=document.querySelector('[data-testid=hatch-chat-switcher-trigger]');
+   if(visible(open))open.click();
+   return null
+ }
+ const first=[...panel.querySelectorAll('[data-testid=hatch-thread-row][data-slot=context-menu-trigger]')].find(visible);
+ if(!first)return null;
+ if(first.getAttribute('aria-current')!=='page'){first.click();return null}
+ const thread=location.pathname.match(/^\/thread\/([a-zA-Z0-9_-]{1,160})$/)?.[1];
+ if(!thread||thread==='new')return null;
+ const messages=[...document.querySelectorAll('[data-message-id][data-message-role]')].filter(n=>visible(n)&&
+   !n.closest('aside,nav,dialog,[data-testid^=hatch-status-panel],[data-testid^=hatch-side-chats]'));
+ const user=messages.findLast(n=>n.dataset.messageRole==='user');
+ if(!user)return null;
+ __CARD__
+ const scheduled=messages.some(n=>n.dataset.messageRole==='assistant'&&(user.compareDocumentPosition(n)&4)&&scheduleCard(n));
+ const prompt=user.querySelector('[class*=chat-user-bubble],[class*=hatch-user-bubble-bg]')?.innerText;
+ return {thread,user:user.dataset.messageId,last:messages.at(-1).dataset.messageId,scheduled,prompt}
+})()""".replace('__CARD__',SCHEDULE_CARD)
+
+
+def observe_latest(api,parent,inboxes,lock):
+    """Read-only companion. Never navigate a page that is receiving a turn."""
+    from types import SimpleNamespace
+    engine=api.engine
+    previous=None
+    child=None
+    anchors={}
+    def detach():
+        nonlocal child
+        if child:
+            child.closed.set()
+            with lock:inboxes.pop(child.token,None)
+            child=None
+    def connected():
+        return not (parent.closed.is_set() or parent.moved or time.monotonic()-parent.active>240)
+    while connected():
+        try:
+            acc=api.ACCOUNT_POOL.acquire(account_id=parent.account,record_use=False,timeout=3)
+            try:
+                if acc['id']!=parent.account or not acc.get('enabled',True):return
+                api._bind_account_proxy(acc)
+                engine.start()
+                engine.ensure_page(acc['cookies'],acc.get('cookies_exp'),account_id=parent.account)
+            finally:
+                api.ACCOUNT_POOL.release(acc['id'])
+            if engine.current_acc_id!=parent.account:return
+            engine.page.send('Page.navigate',{'url':'https://muse.ai/'})
+            if not engine._wait_ws_ready(engine.page,timeout=12):raise TimeoutError()
+            candidate=None
+            while connected() and not parent.closed.wait(.65):
+                if engine.current_acc_id!=parent.account:return
+                page=engine.page
+                info=page.js(LATEST_SIDE,timeout=3)
+                if not isinstance(info,dict) or not info.get('thread'):
+                    candidate=None
+                    continue
+                key=(info['thread'],info['user'])
+                if key!=candidate:
+                    candidate=key
+                    continue  # let the newly selected row finish mounting
+                proof=thread_proof(key[0],info['prompt']) if info.get('prompt') else ''
+                with lock:
+                    bound=any(w.account==parent.account and w.thread==key[0] and w.delivery and
+                              not w.closed.is_set() and (not proof or not w.expected_proof or w.expected_proof==proof)
+                              for w in inboxes.values())
+                if bound:
+                    detach()
+                    previous=key
+                    continue
+                if not child or child.closed.is_set() or previous!=key:
+                    detach()
+                    # Start ordinary chats at the high-water mark. For a native
+                    # schedule restore its own latest turn, including the card.
+                    if len(anchors)>128:anchors.pop(next(iter(anchors)))
+                    anchor=anchors.setdefault(key,key[1] if info.get('scheduled') or previous and key!=previous else info['last'])
+                    selector=dict(after=anchor,side=key[0],user=key[1])
+                    turn=SimpleNamespace(key=selector,engine=engine,thread_id=key[0],posted=[],
+                        channel=SimpleNamespace(hashes=set(),posted_keys={}),monitor=Monitor(engine,''))
+                    child=Inbox(turn,None,[])
+                    child.restored=True
+                    previous=key
+                    with lock:inboxes[child.token]=child
+                    parent.publish(dict(side=dict(thread=key[0],anchor=anchor,token=child.token,proof=proof)))
+                child.sample()
+        except Exception:
+            # Retry only this reader. Never resend a chat or schedule command.
+            if not connected():return
+        finally:
+            detach()
+            try:engine.close_current_page()
+            finally:api._clear_account_proxy()
+        parent.closed.wait(6)
+
+
 def install_connections(api,inboxes):
     """Restore only the workbench's bound conversation. No generation or rotation."""
     from types import SimpleNamespace
@@ -1881,6 +1994,8 @@ def install_connections(api,inboxes):
                 inboxes[listener.token]=listener
                 opening.pop(slot(req),None)
             ready.set()
+            if main and hasattr(api,'store'):
+                threading.Thread(target=observe_latest,args=(api,listener,inboxes,lock),daemon=True).start()
             listener.listen(api)
         except Exception:
             # A failed read must never start another send or expose browser data.
@@ -1953,6 +2068,7 @@ def install(api):
     channels={}
     inboxes={}
     install_connections(api,inboxes)
+    install_schedules(api,inboxes)
     media={}
 
     @api.app.post('/studio-chat/recovered',include_in_schema=False)
@@ -2005,6 +2121,7 @@ def install(api):
         prompt=NativePrompt(caption,body.files) if body.files else ContextPrompt(caption)
         prompt.listen=True
         prompt.delivery_id=body.delivery_id
+        prompt.schedule_account=body.schedule_account
         prompt.temporary_account=body.temporary_account
         prompt.preferred_account=body.temporary_account or body.previous_account
         if body.previous_account and not body.detached:
