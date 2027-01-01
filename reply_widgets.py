@@ -521,7 +521,7 @@ STATUS = r"""((prompt,started,open,title,seen,canOpen,reading)=>{
        const thread=location.pathname.match(/^\/thread\/([\w-]+)$/)?.[1];
        if(thread)for(const el of pane.querySelectorAll('[data-testid^="hatch-chat-file-card-"]')){
          if(!el.getClientRects().length||el.closest('[hidden],[aria-hidden=true]')||
-            getComputedStyle(el).visibility!=='visible'||documents.length>=6)continue;
+            getComputedStyle(el).visibility!=='visible')continue;
          const card=el.dataset.testid;
          const hex=card.match(/^hatch-chat-file-card-((?:[\da-f]{2}){1,2048})$/i)?.[1];
          if(!hex)continue;

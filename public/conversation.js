@@ -2829,7 +2829,7 @@
      if(!file?.origin?.card||file.origin.account!==owner||r?.deletedDocuments?.some(x=>sameFile(x,file.origin)))continue;
      const widget=r?.widgets?.find(w=>w.kind==='markdown'&&sameFile(w.origin,file.origin));
      shown.add(widget);
-     content.append(documentCard(widget||file,r))
+     content.append(documentCard(widget||file,r,file,ev.label))
    }
    if(summaryStep&&r?.widgets){
      for(const w of r.widgets){
@@ -3526,18 +3526,67 @@
  }
  const sameFile=(a,b)=>a?.card&&b?.card&&a.account===b.account&&a.thread===b.thread&&a.card===b.card;
  const mdCards=new WeakMap(),mdReads=new Map(),mdJobs=new Map();
- function documentCard(w,r){
+ const mdKey=o=>JSON.stringify([o.account,o.thread,o.card]);
+ // A short-lived, verified copy also covers server-only task rows. Never
+ // cache a thumbnail, a failed read, or a locally edited draft as source.
+ const mdCopies=new Map();
+ function mdCopy(origin){
+   if(!origin?.card)return;
+   const key=mdKey(origin),copy=mdCopies.get(key);
+   if(copy&&performance.now()-copy.at<60000)return copy.text;
+   mdCopies.delete(key)
+ }
+ function mdRequest(origin,action,previous='',text=''){
+   const {account,thread,card,task,step}=origin,key=mdKey(origin);
+   const read=action==='read';
+   if(read&&mdReads.has(key))return mdReads.get(key);
+   const run=async()=>{
+     if(!read)mdCopies.delete(key);
+     const data=await api('/studio-chat/markdown',{method:'POST',body:JSON.stringify({
+       account,thread,card,task,step,action,previous,text})});
+     if(action==='delete'?data?.deleted!==true:typeof data?.text!=='string')throw Error('无法确认 Muse 文件状态。');
+     if(action!=='delete'){
+       mdCopies.delete(key);
+       mdCopies.set(key,{text:data.text,at:performance.now()});
+       if(mdCopies.size>12)mdCopies.delete(mdCopies.keys().next().value)
+     }
+     return data.text
+   };
+   const pending=(mdJobs.get(account)||Promise.resolve()).then(run,run).finally(()=>{
+     if(mdJobs.get(account)===pending)mdJobs.delete(account);
+     if(read&&mdReads.get(key)===pending)mdReads.delete(key)
+   });
+   mdJobs.set(account,pending);
+   if(read)mdReads.set(key,pending);
+   return pending
+ }
+ function documentCard(w,r,taskFile,step){
+   const origin=taskFile?.origin?.task?{...taskFile.origin,step}:w.origin;
+   const preview=w.preview||taskFile?.preview;
    const wrap=node('div','mc-md-card'),caption=node('span','mc-caption'),label=node('span');
-   const card=button('查看 '+w.name,()=>openMarkdown(w,r,card));
+   const card=button('查看 '+w.name,()=>openMarkdown(w,r,card,origin,preview));
    card.className='mc-file';
    label.append(node('strong','',w.name),node('small','','MD'));
    caption.append(node('span','mc-page-icon','MD'),label);
-   const sample=mdView((w.text??w.preview??w.name).slice(0,1800));
+   const sample=mdView((mdCopy(origin)??w.text??preview??w.name).slice(0,1800));
    sample.inert=true;
    card.replaceChildren(sample,caption);
-   const more=button('更多选项',()=>openMarkdown(w,r,card,true),'dots');
+   const more=button('更多选项',()=>openMarkdown(w,r,card,origin,preview,true),'dots');
    more.className='mc-md-options';
    wrap.append(card,more);mdCards.set(wrap,w);
+   // Warm just the selected document, not the task list or other accounts.
+   if(taskFile&&origin?.task&&w.text==null){
+     let timer;
+     const warm=()=>{
+       clearTimeout(timer);
+       timer=setTimeout(()=>{
+         if(!card.isConnected||!detail.open||mdJobs.has(origin.account)||mdCopy(origin)!=null||w.text!=null)return;
+         mdRequest(origin,'read').catch(()=>{})
+       },180)
+     };
+     card.onpointerenter=card.onfocus=warm;
+     card.onpointerleave=card.onblur=()=>clearTimeout(timer)
+   }
    return wrap
  }
  // Convert only the supported editable DOM. Preserve unedited source blocks,
@@ -3598,7 +3647,7 @@
    setTimeout(()=>URL.revokeObjectURL(a.href),30000)
  }
  let mdSession;
- function openMarkdown(w,r,trigger,showMenu=false){
+ function openMarkdown(w,r,trigger,origin,preview,showMenu=false){
    if(mdSession&&!mdSession.close())return;
    const previous=detail.open?{id:activeId,step:chosenStep}:null;
    if(previous)detail.close();
@@ -3609,15 +3658,18 @@
    title.title=w.name;message.setAttribute('role','status');
    const body=node('div','mc-md-scroll'),source=node('textarea','mc-md-source');
    source.ariaLabel='Markdown 源代码';source.spellcheck=false;source.hidden=true;
-   const origin=w.origin;
    const remote=!!(origin?.card&&origin.thread&&origin.account);
-   const openAfterLoad=showMenu&&w.text==null;
-   let initial=w.text??'',paper=editablePaper(initial),dirty=false,busy=false,loading=false,loaded=w.text!=null;
-   const value=()=>source.hidden?paper.markdown():source.value;
+   const cached=mdCopy(origin)??w.text;
+   const openAfterLoad=showMenu&&cached==null;
+   let loaded=cached!=null,initial=cached??'',dirty=false,busy=false,loading=false;
+   let paper=loaded?editablePaper(initial):mdView(preview||'');
+   const value=()=>!loaded?'':source.hidden?paper.markdown():source.value;
+   const retry=button('重新读取',()=>sync('read'));
+   retry.className='mc-md-retry';
    const announce=text=>{message.textContent=text;message.hidden=!text};
    const localHint=remote?'':'本机副本 · 更改仅保存在本机';
    const update=()=>{
-     dirty=value()!==initial;
+     dirty=loaded&&value()!==initial;
      saveBtn.hidden=!dirty;saveBtn.disabled=busy||loading;remove.disabled=!loaded||busy||loading;
      if(paper.isContentEditable!==(loaded&&!busy))paper.contentEditable=String(loaded&&!busy);
      source.readOnly=busy||!loaded;
@@ -3643,41 +3695,23 @@
      }else if(trigger.isConnected)trigger.focus({preventScroll:true});
      return true
    }
-   const call=(action,text='')=>{
-     // Closing one entry point doesn't stop its browser job. Rejoin a read
-     // for this exact card and serialize other operations on the same account.
-     const {account,thread,card,task}=origin,key=JSON.stringify([account,thread,card]);
-     const read=action==='read';
-     if(read&&mdReads.has(key))return mdReads.get(key);
-     const previous=initial;
-     const run=async()=>{
-       const data=await api('/studio-chat/markdown',{method:'POST',body:JSON.stringify({
-         account,thread,card,task,action,previous,text})});
-       if(action==='delete'?data?.deleted!==true:typeof data?.text!=='string')throw Error('无法确认 Muse 文件状态。');
-       return data.text
-     };
-     const pending=(mdJobs.get(account)||Promise.resolve()).then(run,run).finally(()=>{
-       if(mdJobs.get(account)===pending)mdJobs.delete(account);
-       if(read&&mdReads.get(key)===pending)mdReads.delete(key)
-     });
-     mdJobs.set(account,pending);
-     if(read)mdReads.set(key,pending);
-     return pending
-   };
    async function sync(action){
      if(busy||loading)return;
      const removeFile=action==='delete';
      if(removeFile&&!confirm('删除'+w.name+'？\n'+(remote?'这将从 Muse 资源库删除原文件，此操作无法撤销。':'这将删除本机副本，此操作无法撤销。')))return;
      loading=action==='read';busy=!loading;update();
-     const text=value();announce(loading?(loaded?'':'正在读取 Muse 原件…'):removeFile?'正在删除…':'正在保存…');
+     const text=value();announce(loading?(loaded?'':preview?'文件预览 · 正在核对 Muse 原件…':'正在读取 Muse 原件…'):removeFile?'正在删除…':'正在保存…');
      try{
-       const next=remote?await call(action,text):text;
+       const next=remote?await mdRequest(origin,action,loading?'':initial,loading?'':text):text;
        if(!reader.isConnected)return;
-       if(loading&&loaded&&(dirty||initial===next)){
+       const keepDraft=()=>{
+         if(!loading||!loaded||!dirty)return false;
          loading=false;update();
          if(initial!==next)announce('Muse 原文件已更改，请先下载草稿再重新打开。');
-         return
-       }
+         return true
+       };
+       if(keepDraft())return;
+       if(loading&&loaded&&initial===next&&w.text===next){loading=false;update();return}
        if(!removeFile&&typeof next!=='string')throw Error('没有取得文档内容。');
        if(r&&!remote&&!r.widgets?.includes(w))throw Error('文件已更改，请重新打开。');
        if(r&&rows.includes(r)){
@@ -3685,6 +3719,9 @@
          if(!remote&&!db)throw Error('本机存储不可用，请下载草稿。');
          const widgets=r.widgets,deleted=r.deletedDocuments;
          const docs=new Set([w,...(widgets||[]).filter(match)]);
+         for(const ev of r.nativeSteps||[])for(const doc of ev.documents||[]){
+           if(sameFile(doc.origin,origin))docs.add(doc)
+         }
          const old=Array.from(docs,d=>[d,d.text,d.updated]);
          if(removeFile){
            r.widgets=widgets?.filter(x=>!match(x));
@@ -3702,6 +3739,7 @@
            }
          }
        }
+       if(!reader.isConnected)return;
        for(const el of root.querySelectorAll('.mc-md-card')){
          const doc=mdCards.get(el);
          if(!doc||!(doc===w||sameFile(doc.origin,origin)))continue;
@@ -3713,11 +3751,16 @@
          }
        }
        if(removeFile){close(true);return}
-       loaded=true;initial=next;replace(next);loading=busy=false;update();
+       if(keepDraft())return;
+       if(!loaded||initial!==next)replace(next);
+       loaded=true;initial=next;loading=busy=false;update();
        if(action==='save')announce(remote?'已保存到 Muse':'已保存在本机');
        else if(openAfterLoad)more.click()
      }catch(e){
-       loading=busy=false;update();announce(e.message||'操作未完成，请重试。')
+       if(!reader.isConnected)return;
+       loading=busy=false;update();
+       announce((!loaded&&preview?'仅显示预览 · ':'')+(e.message||'操作未完成，请重试。'));
+       if(action==='read')message.append(retry);
      }
    }
    const wide=button('最大化',()=>{

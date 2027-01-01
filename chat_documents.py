@@ -81,7 +81,7 @@ def attach_documents(app, auth):
 
 # Match the same file card in the same authenticated thread, then use Muse's
 # own source editor. Never execute document text or send it as a chat prompt.
-EDITOR = r"""(async ({target,card,task,action,previous,text})=>{
+EDITOR = r"""(async ({target,card,task,step,action,previous,text})=>{
  const sleep=ms=>new Promise(ok=>setTimeout(ok,ms));
  const wait=async(fn,ms=6000)=>{
    for(let end=Date.now()+ms;Date.now()<end;){
@@ -91,14 +91,50 @@ EDITOR = r"""(async ({target,card,task,action,previous,text})=>{
    }
  };
  const get=id=>document.querySelector('[data-testid="hatch-file-editor-'+id+'"]');
- let scope=document;
- const match=()=>[...scope.querySelectorAll('[data-testid="'+card+'"]')].find(e=>
-   e.getClientRects().length&&!e.closest('nav,aside,form,[hidden],[aria-hidden=true],[class*=chat-user-bubble]'));
- // A card higher in a virtualized thread has no DOM node at the bottom.
- // Search overlapping viewports on this dedicated editor page only.
+ const visible=e=>e.getClientRects().length&&getComputedStyle(e).visibility==='visible'&&
+   !e.closest('nav,form,[hidden],[aria-hidden=true],[class*=chat-user-bubble],[data-message-role=user]');
+ const dialogs=()=>[...document.querySelectorAll('[role=dialog],dialog[open]')].filter(visible);
+ // Muse swaps the loading dialog for another node. Resolve the current
+ // task on every poll, including the poll immediately before the click.
+ const taskDialog=()=>dialogs().find(d=>{
+   const lines=d.innerText.trim().split('\n',3).map(t=>t.trim());
+   return task&&(lines[1]===task||[...d.querySelectorAll('h1,h2,[data-testid=task-title]')].some(h=>
+     visible(h)&&!h.closest('[data-testid^="hatch-chat-file-card-"]')&&h.innerText.trim().split('\n').some(t=>t.trim()===task)))
+ });
+ const match=()=>{
+   const scope=taskDialog();
+   if(!scope&&dialogs().length)return;
+   return [...(scope||document).querySelectorAll('[data-testid="'+card+'"]')].find(e=>visible(e)&&
+     (scope?e.closest('[role=dialog],dialog[open]')===scope:!e.closest('aside,[data-testid^=hatch-status-panel]')))
+ };
+ const taskRow=()=>{
+   const rows=[...document.querySelectorAll('[data-testid=hatch-status-panel-sliding-surface] button.items-start')]
+     .filter(b=>visible(b)&&!b.disabled&&b.innerText.split('\n')[0].trim()===task);
+   if(rows.length===1)return rows[0]
+ };
  const locate=async()=>{
+   if(task){
+     const found=await wait(()=>match()||taskDialog()||taskRow(),5000);
+     if(match())return true;
+     if(found===taskRow()&&found&&!dialogs().length)found.click();
+     if(found){
+       const selected=new WeakSet();
+       return !!await wait(()=>{
+         if(match())return true;
+         const dlg=taskDialog();
+         if(!dlg||selected.has(dlg)||!step)return;
+         const rows=[...dlg.querySelectorAll('button.items-start')].filter(b=>visible(b)&&
+           !b.disabled&&!b.closest('a,form,[data-testid^="hatch-chat-file-card-"]')&&b.innerText.trim()===step);
+         if(rows.length===1){
+           selected.add(dlg);
+           if(!rows[0].matches('[aria-selected=true],[aria-pressed=true],[data-state=active],[aria-current=step]'))rows[0].click()
+         }
+       },10000)
+     }
+   }
+   // Chat cards can be virtualized. Only scroll this dedicated reader.
    if(await wait(match,1600))return true;
-   const end=Date.now()+(task?1900:12400);
+   const end=Date.now()+12400;
    let forward=true;
    while(Date.now()<end){
      if(location.origin+location.pathname!==target)throw Error('thread');
@@ -118,18 +154,8 @@ EDITOR = r"""(async ({target,card,task,action,previous,text})=>{
    }
    return !!match()
  };
- if(!await locate()&&task){
-   // Some documents are presented only on the native task summary.
-   const tasks=[...document.querySelectorAll('[data-testid=hatch-status-panel-sliding-surface] button.items-start')]
-     .filter(b=>b.innerText.split('\n')[0].trim()===task);
-   if(tasks.length===1){
-     tasks[0].click();
-     const dialog=await wait(()=>document.querySelector('[role=dialog]'));
-     if(dialog){scope=dialog;await wait(match)}
-   }
- }
- await sleep(650);
- const item=match();
+ const located=await locate();
+ const item=located&&match();
  if(location.origin+location.pathname!==target||!item||get('header'))return {error:'找不到原会话中的文件卡片。'};
  item.click();
  let name=await wait(()=>get('file-name'),3600);
@@ -194,7 +220,7 @@ def edit_markdown(engine, doc):
             try:
                 if page.js('location.origin+location.pathname==='+json.dumps(target)+
                            '&&!!document.querySelector("textarea")',timeout=2):
-                    args=dict(target=target,card=doc.card,task=doc.task,action=action,previous=doc.previous,text=doc.text)
+                    args=dict(target=target,card=doc.card,task=doc.task,step=getattr(doc,'step',''),action=action,previous=doc.previous,text=doc.text)
                     break
             except Exception:
                 continue
@@ -224,7 +250,8 @@ def attach_markdown(api):
         account: str = Field(min_length=1,max_length=160)
         thread: str = Field(pattern=r'^[a-zA-Z0-9_-]{1,160}$')
         card: str = Field(pattern=r'^hatch-chat-file-card-([a-fA-F0-9]{2}){1,2048}$')
-        task: str = Field(default='',max_length=120)
+        task: str = Field(default='',max_length=1024)
+        step: str = Field(default='',max_length=4096)
         action: Literal['read','save','delete']
         previous: str = Field(default='',max_length=1048576)
         text: str = Field(default='',max_length=1048576)
@@ -236,10 +263,16 @@ def attach_markdown(api):
             raise HTTPException(400,'无效的 Markdown 文件。')
         if len(doc.text.encode())>1048576:
             raise HTTPException(413,'文档不能超过 1 MiB。')
+        # Reconnecting inboxes can hold the lease during a cold browser
+        # start. Wait for this exact account, never rotate or resend.
+        reading=doc.action=='read'
         try:
-            acc=api.ACCOUNT_POOL.acquire(account_id=doc.account,record_use=False,timeout=3)
-        except (api.MuseGenerationError,api.MuseAuthError):
-            raise HTTPException(409,'原账号暂不可用，请稍后重试。')
+            acc=api.ACCOUNT_POOL.acquire(account_id=doc.account,record_use=False,timeout=20 if reading else 3)
+        except api.MuseAuthError:
+            raise HTTPException(409,'原账号暂不可用，请核对账号状态。')
+        except api.MuseGenerationError:
+            raise HTTPException(409,'原账号正忙，请稍后重试。')
+        leased=True
         try:
             if acc['id']!=doc.account or not acc.get('enabled',True):
                 raise HTTPException(409,'无法核对原账号。')
@@ -247,6 +280,11 @@ def attach_markdown(api):
                 api._bind_account_proxy(acc)
                 api.engine.start()
                 api.engine.ensure_page(acc['cookies'],acc.get('cookies_exp'),account_id=doc.account)
+                # Like the inbox, read on the thread-local page after setup.
+                # Mutations keep their lease through native confirmation.
+                if reading:
+                    leased=False
+                    api.ACCOUNT_POOL.release(acc['id'])
                 result=edit_markdown(api.engine,doc)
             finally:
                 try:api.engine.close_current_page()
@@ -259,7 +297,7 @@ def attach_markdown(api):
         except Exception:
             raise HTTPException(502,'未能确认 Muse 原文件状态，请核对原件。')
         finally:
-            api.ACCOUNT_POOL.release(acc['id'])
+            if leased:api.ACCOUNT_POOL.release(acc['id'])
 
 
     printing=threading.BoundedSemaphore(2)

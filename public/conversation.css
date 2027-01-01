@@ -938,7 +938,9 @@ body:has(#operations:not([hidden]) .mc:not([hidden])){background:#fbfbfb}
 .mc-md-menu hr{margin:6px 4px;border:0;border-top:1px solid var(--edge,#ddd)}
 #operations .mc .mc-md-menu button:last-child{color:#ed263b}
 .mc-md-scroll{min-height:0;flex:1;overflow:auto;overscroll-behavior:contain;scrollbar-width:thin}
-.mc-md-status{font-size:12px;padding:6px 18px;background:var(--bubble)}
+.mc-md-status{font-size:12px;padding:6px 18px;background:var(--bubble);overflow-wrap:anywhere}
+#operations .mc .mc-md-status .mc-md-retry{font-size:inherit;font-weight:600;color:var(--ink);background:var(--base,white);border-radius:14px;margin-inline-start:10px;padding:4px 10px}
+#operations .mc .mc-md-status .mc-md-retry:hover{background:var(--mine,#b6ddff);color:var(--ink,#101820)}
 #operations .mc .mc-md-scroll .mc-paper,#operations .mc .mc-md-source{width:100%;min-height:100%;margin:auto;max-width:768px;padding:76px 24px 90px;outline:none;background:inherit;color:inherit;font-size:16px;line-height:26px;overflow-wrap:anywhere}
 #operations .mc .mc-md-source{display:block;height:100%;padding:28px 24px;font:14px/23px Consolas,monospace;border:none;resize:none;white-space:pre-wrap}
 #operations .mc :is(.mc-md-scroll,.mc-md-card) .mc-paper h1{font-size:1.875em;line-height:1.14;margin-bottom:.4em}

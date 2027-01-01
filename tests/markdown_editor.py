@@ -98,9 +98,74 @@ def extraction(p):
       }
     }""",card)
     assert p.evaluate(EDITOR,dict(args,action='read'))=={'text':'recovered'}
+    # The mounted task is a new dialog, not the transient loading shell.
+    # A card with the right ID in an unrelated dialog must never be opened.
+    for step in ('已完成','写入记录'):
+        p.set_content('<div data-testid="hatch-status-panel-sliding-surface">'
+                      '<button class="items-start">准备文件<br>12:00</button></div>')
+        p.evaluate("""([card,step])=>{
+          window.wrong=false;
+          document.querySelector('button').onclick=()=>{
+            const shell=document.createElement('div');
+            shell.role='dialog';shell.textContent='加载中';document.body.append(shell);
+            const cardNode=document.createElement('span');
+            cardNode.dataset.testid=card;cardNode.textContent='test.md';
+            cardNode.onclick=()=>document.body.insertAdjacentHTML('beforeend',
+              '<div data-testid=hatch-file-editor-file-name>test.md</div>'+
+              '<textarea data-testid=hatch-file-editor-textarea>full source</textarea>');
+            setTimeout(()=>{
+              const wrong=shell.cloneNode();
+              wrong.innerHTML='<h2>已完成<br>其他任务</h2>';
+              const other=cardNode.cloneNode(true);other.onclick=()=>window.wrong=true;
+              wrong.append(other);shell.replaceWith(wrong);
+              setTimeout(()=>{
+                const ready=shell.cloneNode();
+                ready.innerHTML='<h2>已完成<br>准备文件</h2>';
+                if(step==='已完成')ready.append(cardNode);
+                else{
+                  const pick=document.createElement('button');
+                  pick.className='items-start';pick.textContent=step;
+                  pick.onclick=()=>ready.append(cardNode);
+                  ready.append(pick)
+                }
+                wrong.replaceWith(ready)
+              },200)
+            },100)
+          }
+        }""",[card,step])
+        result=p.evaluate(EDITOR,dict(args,action='read',task='准备文件',step=step))
+        assert result=={'text':'full source'} and not p.evaluate('window.wrong')
+
+
+def document_lease():
+    from unittest.mock import Mock, patch
+    from fastapi import HTTPException
+    api=Mock(app=FastAPI(),auth=lambda:True,MuseAuthError=PermissionError,MuseGenerationError=TimeoutError)
+    attach_markdown(api)
+    endpoint=next(r.endpoint for r in api.app.routes if r.path=='/studio-chat/markdown')
+    pool=api.ACCOUNT_POOL
+    pool.acquire.return_value=dict(id='A',cookies={})
+    def check(engine,doc):
+        assert pool.release.call_count==int(doc.action=='read')
+        return {'text':source}
+    with patch('chat_documents.edit_markdown',side_effect=check) as editor:
+        for action in ('read','save'):
+            pool.reset_mock()
+            doc=endpoint.__annotations__['doc'](**origin,action=action)
+            assert endpoint(doc)=={'text':source}
+            pool.acquire.assert_called_once_with(account_id='A',record_use=False,timeout=20 if action=='read' else 3)
+            pool.release.assert_called_once_with('A')
+        pool.reset_mock()
+        pool.acquire.side_effect=TimeoutError
+        try:endpoint(endpoint.__annotations__['doc'](**origin,action='read'))
+        except HTTPException as exc:assert exc.status_code==409 and '正忙' in exc.detail
+        else:raise AssertionError('busy account')
+        pool.release.assert_not_called()
+        assert editor.call_count==2
 
 
 def run():
+    document_lease()
     doc=dict(kind='markdown',name='test.md',text=source,origin=origin)
     turn=dict(time=1798400000000,kind='chat',prompt='准备文件',answer='准备好了',account='A',attachments=[],
               nativeTitle='准备文件',nativeState='已完成',widgets=[doc],
@@ -116,6 +181,7 @@ def run():
         p.route('https://example.test/**', lambda r:r.fulfill(body='<body></body>',content_type='text/html'))
         extraction(p)
         held=[]
+        pending=[]
         def route(r):
             path=urlsplit(r.request.url).path
             if path.startswith('/studio/'):
@@ -123,6 +189,11 @@ def run():
                 if f.is_file():return r.fulfill(path=str(f))
             if path=='/studio-chat/markdown':
                 data=r.request.post_data_json
+                if data['thread']=='task':
+                    assert data['action']=='read' and data['step']=='已完成' and data['task']=='任务文档'
+                    assert not data['text'] and not data['previous']
+                    pending.append(r)
+                    return
                 assert all(data[k]==v for k,v in origin.items())
                 calls.append(data['action'])
                 if data['action']=='read' and not held:
@@ -248,6 +319,46 @@ def run():
         p.locator('.mc-steps>button').nth(1).click()
         expect(p.locator('.mc-summary .mc-md-card')).to_have_count(0)
         assert calls.count('delete')==1 and not errors,errors
+        # Task-only attachment, no matching chat widget, first read fails.
+        # The card preview is immediate but it must never become editable source.
+        only=dict(origin=dict(origin,thread='task',task='任务文档'),name='test.md',preview='# 卡片预览')
+        sample=dict(turn,time=turn['time']+1,nativeTitle='任务文档',widgets=[],
+                    nativeSteps=[dict(label='已开始'),dict(label='已完成',documents=[only])])
+        p.evaluate("""async row=>{
+          const db=await new Promise(ok=>{const q=indexedDB.open('mv-main-conversation');q.onsuccess=()=>ok(q.result)});
+          const tx=db.transaction('turns','readwrite');tx.objectStore('turns').put(row);
+          await new Promise(ok=>tx.oncomplete=ok);db.close()
+        }""",sample)
+        p.set_viewport_size(dict(width=1440,height=920))
+        p.reload()
+        p.locator('.mc-task').filter(has_text='任务文档').first.click()
+        p.locator('.mc-summary .mc-file').click()
+        expect(paper).to_contain_text('卡片预览')
+        assert not paper.evaluate('n=>n.isContentEditable')
+        assert md.get_by_label('更多操作').is_disabled()
+        expect(md.locator('.mc-md-save')).to_be_hidden()
+        p.wait_for_timeout(150)
+        pending[0].fulfill(status=409,json={'detail':'原件暂不可用'})
+        expect(md.locator('.mc-md-status')).to_contain_text('原件暂不可用')
+        expect(paper).to_contain_text('卡片预览')
+        md.get_by_label('重新读取').click()
+        p.keyboard.press('Escape')
+        p.locator('.mc-summary .mc-file').click()
+        expect(paper).to_contain_text('卡片预览')
+        assert len(pending)==2
+        pending[1].fulfill(json={'text':'# 原件正文\n\n完整尾行'})
+        expect(paper).to_contain_text('完整尾行')
+        assert paper.evaluate('n=>n.isContentEditable')
+        p.keyboard.press('Escape')
+        p.reload()
+        p.locator('.mc-task').filter(has_text='任务文档').first.click()
+        p.locator('.mc-summary .mc-file').click()
+        expect(paper).to_contain_text('完整尾行')
+        for width,theme in [(1440,'light'),(350,'dark')]:
+            p.set_viewport_size(dict(width=width,height=740))
+            p.emulate_media(color_scheme=theme)
+            assert md.locator('.mc-md-scroll').evaluate('n=>n.scrollWidth<=n.clientWidth')
+        assert not errors,errors
         b.close()
 
 
