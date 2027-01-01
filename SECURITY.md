@@ -1,10 +1,17 @@
 # 安全说明
 
-本项目面向单用户 Windows 本机部署。请勿将服务端口映射到公网、转发至共享网络，或把本机访问密钥内嵌到公开网页。
+<sub>SECURITY</sub>
 
-- 仅加载经过检查且信任的扩展。账号会话可以代表用户访问服务，应像密码一样保管。
-- 生成和对话需要向外部服务提交提示词与素材。请勿上传无权处理的数据。
-- 运行后产生的 .local、.venv、浏览器数据、密钥和日志不得加入版本控制。清理工作区前请先备份本地作品。
-- 一键更新会从 MuseVideo2API 的 GitHub 仓库下载并运行工作台代码。生成服务版本保持不变。请核对来源和变更，先完成正在进行的任务。
+工作台面向单用户 Windows 本机部署。请保持服务只在本机可用，不要把端口映射到公网或共享网络。<br><sub>The studio is intended for one user on a Windows PC. Keep the server on the local machine. Do not expose its port to the internet or a shared network.</sub>
 
-报告普通故障时，请附操作系统、Python 版本、工作台版本、操作步骤和脱敏后的错误信息。请勿在公开 Issue 中粘贴 Cookie、登录链接、访问密钥或包含私密内容的截图。如果发现涉及敏感数据的缺陷，请先通过仓库的私密漏洞报告入口联系维护者。如入口不可用，可先提交不含细节的联系请求。
+- 只安装检查并信任的扩展。像保护密码一样保管登录会话、Cookie 和本机密钥。<br><sub>Review extensions before installing them. Protect sessions, cookies and local keys like passwords.</sub>
+- 提示词和素材会发送到 Muse。只上传有权处理的内容，账号池内的账号应允许互相共享这些素材。<br><sub>Prompts and files are sent to Muse. Use only material you have permission to share with Muse and with other accounts in the same pool.</sub>
+- 不要分享 `.local`、`.venv`、浏览器资料或原始日志。更新前备份作品并结束任务，核对 GitHub 下载来源。<br><sub>Keep runtime folders, browser profiles and raw logs private. Back up your work, finish active jobs and verify the GitHub download source before updating.</sub>
+
+## 报告问题
+
+<sub>REPORTING A PROBLEM</sub>
+
+一般故障请提供系统、Python 和工作台版本、复现步骤与脱敏报错。请勿在公开 Issue 中贴密钥、登录链接或私人截图。<br><sub>For ordinary bugs, include the OS, Python and studio versions, steps to reproduce and a redacted error. Leave credentials, sign-in links and private screenshots out of public issues.</sub>
+
+安全缺陷请优先使用仓库的私密漏洞报告入口。若入口不可用，只提交不含敏感细节的联系请求。<br><sub>For security issues, use private vulnerability reporting if available. Otherwise, ask the maintainer for a private contact channel without posting sensitive details.</sub>

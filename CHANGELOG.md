@@ -1,84 +1,34 @@
-# MuseVideo2API 2.6.0
+# 更新记录
 
-## 统一桌面与源码部署
+<sub>CHANGELOG</sub>
 
-- 工作台、聊天、账号池、账号导入、任务、作品、文档和设置共用一套页面与操作逻辑。账号别名与排序联动，保留运行中任务的删除保护。
-- 统一服务入口与升级清单，保持各安装原有的数据目录。安装后校验所有共享文件，校验失败自动还原。下载期间出现新任务会暂停更新。
-- 新增旧桌面版同步工具和双部署回归。GitHub 仅分发源码，安装和迁移见[使用手册](docs/GUIDE.md)。
+## main
 
-# MuseVideo2API 2.5.0
+- 聊天支持拖动附件排序。单击照常预览。修正中文听写空格、长回复截断和追问顺序。<br><sub>Drag attachments to reorder them and click to preview. Fixed excess spaces in Chinese dictation, truncated replies and misplaced follow-ups.</sub>
+- 账号池可临时切换账号，原有的额度切换规则继续生效。当前连接可接收主动消息，任务动态增加预定任务。<br><sub>Choose a temporary account without changing quota handoffs. The active connection receives incoming messages. Task activity now includes schedules.</sub>
+- 任务步骤支持视频和 Markdown 文件。修复详情重载后找不到文档的问题，打开时先显示已有预览。<br><sub>Task steps now show videos and Markdown files. Fixed document lookup after the details panel reloads. Available previews appear while the original loads.</sub>
+- 聊天原图可以进入作品库。预览区新增上一条、下一条和最新作品，任务记录可复制提示词。<br><sub>Original chat images now appear in the library. Browse previous, next and latest works in the preview, and copy prompts from Task history.</sub>
 
-## 原生回复与消息顺序
+## 2.6.0
 
-- 新回复按 Muse 原页的气泡逐条呈现。保留段落、加粗位置、行内代码、列表、链接、表情和独立重复的消息。
-- 图片、视频和普通追问按原页位置穿插。即使视频先后下载顺序不同，仍能对应各自的展示位置。
-- 网站卡片支持整张打开。回复选项与账号操作分开处理。升级等账号操作由用户在 Muse 原页完成。
-- 继续接收迟到的回复和样式修订。刷新时从浏览器本地记录恢复新版本保存的结构。旧记录中从未保存的字段无法自动还原。
+源码启动和桌面快捷方式共用页面、服务入口和更新清单。更新会校验文件，安装失败时尝试回滚。旧安装可按[迁移说明](docs/GUIDE.md#旧桌面版迁移)同步。<br><sub>The source launcher and desktop shortcut share the same UI, service entry point and update manifest. Updates verify files and attempt rollback on failure. See the [migration guide](docs/GUIDE.md#旧桌面版迁移) for older installs.</sub>
 
-查看[原生一致性核验报告](docs/NATIVE_RESULTS.md)了解检查范围、结果和限制。
+## 2.5.0
 
-# MuseVideo2API 2.4.1
+按 Muse 的消息顺序显示段落、列表、链接、表情与媒体。保留不同消息中的重复文字，接收后续修订。旧记录无法还原从未保存的内容。<br><sub>Preserve Muse message order, formatting, links, emoji and media. Identical messages stay separate, and later revisions can arrive. Older records cannot restore data that was never stored.</sub>
 
-## 对话与素材
+## 2.4.1
 
-- 点输入框或引用区的图片查看原图，点视频打开播放器。多份附件各自提供引用、修改和下载等操作，视频可单独取帧和续拍。
-- 从任务详情查看作品或定位消息后，任务栏保持打开。日期折叠状态和浏览位置保留，窄屏提供消息预览。
-- 刷新时保存最近一次收到的文字修订。意外中断会标明状态，保留未发送草稿，避免自动重发。
+改善附件预览、取帧与任务定位。刷新后恢复同一标签页的创作草稿，素材缺失时先提示。续拍前检查原片和参考帧。<br><sub>Improved attachment previews, frame capture and navigation from tasks. Refreshing restores the current tab’s draft and flags missing files. Extensions check the source and reference frames first.</sub>
 
-## 工作台与恢复
+## 2.4.0
 
-- 同一标签页刷新后恢复参考文件、排列顺序、用途、超时与创作参数。素材未完全恢复时会阻止误提交，提供补齐或确认当前素材的入口。
-- 续拍在提交前检查唯一原片，原片排在首位，附件清单覆盖实际附加的首尾参考帧。自动续拍等待时限至少 15 分钟，手动超时不变。媒体列表延迟更新时保留刚交付的成片。
-- 服务端接单后，即使浏览器保存任务编号失败，页面仍会继续跟踪。此时请保持页面打开，避免刷新。
+在对话里改图和续拍。支持补充要求、按原编号恢复查询和本机补拼，修复流式回复重复及切换账号时的消息归属问题。<br><sub>Edit images and extend clips in chat. Add follow-ups, resume polling by task ID and join late segments locally. Fixed repeated streaming replies and message attribution across accounts.</sub>
 
-## 回归验证
+## 2.1.1
 
-安装开发依赖 Playwright 和 Chrome，在项目 Python 环境中运行 `python tests/run_all.py`。账号切换使用隔离配置，媒体测试使用 FFmpeg 合成的本地片段。若生成服务不在默认目录，可用 `--engine` 指定其源码目录。安装 Node.js 后会额外检查前端脚本语法。
+新增六种运镜和六种风格，支持单独清除、键盘选择和收藏。<br><sub>Added six camera moves and six visual styles with independent controls, keyboard navigation and saved favorites.</sub>
 
-# MuseVideo2API 2.4.0
+## 2.1.0
 
-## 稳定性与兼容性
-
-- **连续发送和上下文**　修正流式文本重复、旧回复误入当前任务、补充消息跨账号串线等问题。明确遇到视频额度不足时，按账号池和剩余时间选择可用账号，只携带本轮素材、要求及已确认的补充。
-- **任务恢复**　统一运行、取消和完成状态。已生成但尚未拿到文件地址时保留任务编号，刷新和继续查询都不会重新创建任务。送达不明确时暂停自动重发。
-- **画面与声音**　同规格视频优先复制视频流，混合画幅或帧率时自动适配。修复固定机位下小主体移动被误判为原片的问题。仅一段有音轨时，另一段以静音补齐。
-- **操作细节**　画幅和秒数默认自动。切换模式时清理失效的引用提示，纠正时长回填、无效草稿和损坏偏好设置导致的启动问题。
-- **安装与维护**　更新检查支持 GitHub 接口限流时回退到正式发布页。备用下载校验源码包 SHA-256，失败时停止安装。保留本地生成服务与账号配置。
-
-## 实测与边界
-
-在真实账号上连续追加两条要求，回复采用了两次补充。帆船续拍实测中途刷新后恢复查询，原片和新增段各 5 秒，自动交付 10 秒、1280 × 720、24 fps 的无声视频。另有两轮等待 600 秒未取得文件，云端耗时和交付受服务状态影响。换号流程通过隔离账号模拟验证。任务详情和卡片取决于 Muse 当轮实际提供的内容。
-
-## 安装与升级
-
-首次使用请安装 Windows 64 位 Python 3.12 和 Chrome 或 Edge，解压后双击 **Start.cmd**。首次启动需访问 GitHub 和 PyPI，并连接自己的 Muse 账号。
-
-旧版升级请先结束任务、退出后台，备份并保留原目录下的 `.local`。将新版源码覆盖到原目录，再运行 **Start.cmd** 安装依赖。已有“一键更新”且依赖一致的版本也可直接在工作台检查更新。更新仅作用于 MuseVideo2API。
-
-本项目为非官方 Windows 本机客户端。源码免费，云端生成使用本人获授权的 Muse 账号及相应额度。请勿分享本机密钥、Cookie、运行目录或含有私人内容的日志。
-
-# MuseVideo2API 2.1.1
-
-## 镜头与风格胶囊
-
-- 提示词下方新增两个独立胶囊，提供六种运镜和六种风格。点击胶囊可更换，点击 × 或再次选择可清除。
-- 选项随生成请求提交，保留原始提示词、字数与补充要求。图片模式只应用风格，切回视频时恢复镜头。
-- 刷新和收藏可保留选择，支持键盘操作和窄屏布局。
-
-首次安装请下载 **Source code (zip)**，解压后运行 **Start.cmd**。已有源码版用户请先备份本机数据，停止后台后更新源码并保留 .local 目录。
-
-[使用手册](https://github.com/yehaiya520/MuseVideo2API/blob/v2.1.1/docs/GUIDE.md)
-
-# MuseVideo2API 2.1.0
-
-首个公开源码版本，面向 Windows 10 / 11 x64。安装 Python 3.12 和 Chrome 或 Edge 后，下载下方 **Source code (zip)**，解压并运行 **Start.cmd**。
-
-- 通过文字、图片和视频组织镜头，支持自由参考、首帧驱动、视频编辑和续拍。
-- 工作台支持提示词收藏、自动比例、快捷时长、作品预览和素材复用。
-- 任务面板区分准备、送达、生成和取回。支持刷新恢复、相同任务去重和有限的送达重试。
-- 可在一个界面管理账号、任务、媒体、队列设置和本地 API。
-- 源码与运行数据分开保存。首次安装从固定提交获取生成服务并校验，后续可在界面检查服务更新。
-
-工作台可免费部署。生成需要自己的 Muse 账号和可用额度。外部服务变化可能影响可用性，实际结果以服务返回为准。
-
-[快速开始](https://github.com/yehaiya520/MuseVideo2API#快速开始) · [使用手册](https://github.com/yehaiya520/MuseVideo2API/blob/main/docs/GUIDE.md) · [API 示例](https://github.com/yehaiya520/MuseVideo2API/blob/main/docs/API.md)
+首个公开源码版。支持文字、图片和视频参考，提供创作工作台、任务跟踪、账号管理与本机 API。<br><sub>First public source release with text, image and video references, a creative studio, task tracking, account management and a local API.</sub>

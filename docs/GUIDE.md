@@ -1,176 +1,178 @@
 # 使用手册
 
+<sub>USER GUIDE　 /　 MuseVideo2API</sub>
+
+[安装](#安装与首次登录) · [对话](#主聊天) · [创作](#素材与提示词) · [任务](#任务状态) · [账号](#切换账号) · [维护](#更新与备份)<br><sub>[Install](#安装与首次登录) · [Chat](#主聊天) · [Studio](#素材与提示词) · [Tasks](#任务状态) · [Accounts](#切换账号) · [Updates](#更新与备份)</sub>
+
 ## 安装与首次登录
 
-在 Windows x64 下安装 Python 3.12、Chrome 或 Edge。把源码解压到当前用户可写入的目录。请勿在压缩包内运行，也不要把项目放进会向他人同步文件的共享目录。
+<sub>SETUP</sub>
 
-双击 Start.cmd 后，程序在项目目录建立独立的 Python 环境，并从固定提交下载服务代码，检查 SHA-256 后再解压。首次启动需要网络，Chrome 优先。浏览器会用一次性启动凭证连接工作台，默认入口为 http://127.0.0.1:18610/studio/ 。
+在 Windows 10 或 11 上安装 Python 3.12 x64 和 Chrome 或 Edge。解压源码到自己的本地目录，双击 **Start.cmd**。不要直接在压缩包或共享同步文件夹中运行。<br><sub>Install Python 3.12 x64 and Chrome or Edge on Windows 10 or 11. Extract the source into a private local folder and run <code>Start.cmd</code>. Avoid shared folders and running directly from the archive.</sub>
 
-1. 前往「账号导入」，复制扩展目录。检查扩展源码和权限，确认信任后，在浏览器扩展管理页加载已解压的扩展。
-2. 在工作台复制本机服务地址和密钥，填写到扩展的对应字段。服务地址使用根地址，API 客户端才需要 /v1 后缀。
-3. 在同一个浏览器资料中正常登录自己的 Muse 账号，通过扩展确认导入。回到账号池，点「测试」核对可用状态。
-4. 工作台支持账号标签、启停、会话检查、保活、额度查询及移除。保活需要本机服务运行，主动登出、账号限制和服务端撤销都可能要求重新登录。
+首次启动会创建独立环境，下载并校验生成服务，然后打开浏览器。默认地址为 `http://127.0.0.1:18610/studio/`。以后可用桌面快捷方式启动同一套程序。<br><sub>The first launch creates an isolated environment, downloads and verifies the backend, then opens the studio at the address above. The desktop shortcut starts the same application.</sub>
+
+1. 打开「账号导入」，复制扩展目录。检查源码和权限后，在浏览器扩展管理页加载已解压的扩展。<br><sub>In Account Import, copy the extension folder path. Review its code and permissions, then load the unpacked extension in your browser.</sub>
+2. 将本机服务地址和密钥填入扩展。用根地址，省略 `/v1`。<br><sub>Enter the local server URL and key in the extension. Use the base URL without <code>/v1</code>.</sub>
+3. 在同一浏览器资料中登录自己的 Muse 账号，确认导入，在「账号池」点「测试」。登录失效时重新导入。<br><sub>Sign in to Muse in the same browser profile, confirm the import and click Test in the account pool. Repeat the import if the session expires.</sub>
 
 ## 主聊天
 
-新版本会按 Muse 实际返回的顺序展示回复、普通追问和媒体。相同文字可能出现在不同气泡里，重复的视频卡片也可能引用同一个文件。新记录会保存原页可见的排版与顺序。旧版本没有记录的样式、表情或附件无法通过刷新补全。
+<sub>CHAT</sub>
 
-网站预览卡和行内链接会在新标签页打开。聊天选项会将选定内容发给 Muse。升级等账号操作会转到 Muse 原页，请先确认日常浏览器中登录的是对应账号。
+点击图片或视频可以预览，按住左键拖动可调整发送顺序。发送前对照缩略图检查“图一”“图二”指的是哪份素材。可以只发文件，也可以在生成中追加消息。<br><sub>Click an image or video to preview it. Drag to change the order and check which files your prompt calls image one and image two. Send files on their own or add a message while generation is in progress.</sub>
 
-### 工作状态与随时补充
+按 **Ctrl + K** 搜索消息。文字和上传附件保存在当前浏览器资料中，生成结果引用媒体库里的文件。删除作品后，历史消息里的引用可能失效。<br><sub>Press Ctrl + K to search. The browser profile stores messages and uploads. Generated media links point to the local library and may stop working if you delete the files.</sub>
 
-顶部和右栏的奶龙头像会根据 Muse 返回的工作状态和当前生成任务同步切换。一般工作时用电脑，查资料时拿放大镜，处理音频时戴耳机，生成图片或视频时拿场记板。点击工作中的顶部头像可查看任务详情。本轮结束或停止接收后恢复原头像。
-
-主聊天只提供「Muse 原生」「生成图片」「生成视频」「续拍视频」四个预设，默认使用「Muse 原生」。旧版「对话」草稿、重新编辑和再次发送会自动使用「Muse 原生」，保留原文与已保存的附件。直接发文字和原附件，由 Muse 决定如何处理。你可以输入「生成一个小猫钓鱼视频，9:16宽高比，15秒」，也可以点「生成视频」，选 9:16 和 15 秒，再输入「生成一个小猫钓鱼视频」。这两种写法在本例中提交相同的要求。实际生成、追问或失败说明以 Muse 返回为准。
-
-所有预设都从同一个 Muse 聊天输入框提交。使用生成或续拍预设时，工作台将所选要求放进当前消息。直接回答当前问题时，同一账号只发送选项文字。回到更早的问题时，工作台会带上相应问题和附件，跳过中途插入的无关轮次。
-
-工作台的等待提示只说明仍在等。看到提示无需重复发送。主回复结束后，工作台会继续检查原页面的新消息，收到后更新对应的聊天记录和任务详情。点击视频直接播放。收到多条相同正文时，每条分别保留。任务总状态与步骤结果分别显示，整个任务标记为「已完成」时，某一个步骤仍可能失败。
-
-如果 Muse 先显示视频卡片，文件尚未取回，工作台会继续接收。只有卡片、还没有正文时，工作台单独显示等待提示。网页刷新后会尝试恢复当前标签页的订阅。看到「接收已断开」时请核对原对话，不会自动再发一次。
-
-保持工作台和账号连接可用。同一账号的新一轮接收会接替原订阅。清空会话、账号失效、服务重启或工作台失联后，原订阅可能失效。工作台没有全账号离线收件箱，期间的消息请在 Muse 原对话核对。
-
-在对话里生成图片、视频或等待文字回复时，可继续输入，也可以点「＋」、拖入或粘贴文件。按 Enter 或点发送箭头即可追发。只发图片也可以。只有输入框和附件栏都为空时，方形按钮才用于请求停止。若首条消息还在排队，追发消息会按顺序等待本轮连接。
-
-例如，先让 Muse 拍一只穿红色短袖的小熊。开始生成后上传服装图，写「把小熊的衣服换成这张图里的款式」。如果同时发了视频和音频，可以在文字里写明「动作参考视频，声音参考录音」。即使下一条是「写一首爱情小诗」，工作台也会发到同一个 Muse 会话，由 Muse 决定如何处理。已经进入渲染的片段可能无法修改，具体以 Muse 的回复和实际成片为准。停止请求也不保证退还额度。
-
-- 追发时保留文件名、顺序和原文件内容。每条最多 10 个附件，单个最多 40 MiB，每个连接内追加的附件合计最多 100 MiB。文件类型是否可用由 Muse 处理。附件未能全部挂载时，工作台会停止本条发送，保留原消息和附件。
-- 「正在送达」消失表示已看到网页气泡。出现「送达未确认」时先核对原会话，必要时使用「放回输入框」。软件不会因缺少回执而自动重发。
-- 连续发送优先使用上次实际处理消息的账号。账号忙碌或不可用时，工作台可分配其他可用账号，带上近期可用的文字上下文与本轮原件。若生成任务因额度不足切换账号，新账号会沿用已确认的追发内容和对应附件。没有确认的消息不会自动迁移。跨账号无法复制原会话的内部工作状态。
-
-相关说明见 [Meta 的 Muse 入门指南](https://www.meta.com/help/superintelligence/1331373868832401/) 和 [Muse Video 2 接口文档](https://dev.meta.ai/docs/api-reference/videos)。追发使用网页会话，公开的视频接口文档没有列出修改正在渲染的任务的操作。
-
-点「任务动态」可按本地日期查看本机聊天和最近 200 条生成任务。点日期或箭头收起和展开分组，刷新后保留折叠状态。任务详情按主任务和子智能体展示，桌面端点左侧步骤查看右侧正文，手机端点步骤展开。只有在官网显示了与本轮任务相匹配的步骤和说明时，才会显示相应的原文。未取得信息时会显示本机阶段或提示暂无说明。生成任务的步骤记录随任务保存在本机，可能包含提示词和文件名。
-
-在「任务动态」里点「定位到消息」可返回原消息。点「查看作品」直接预览并下载。预览窗口的关闭按钮只关闭预览，右侧任务栏保留滚动位置和日期分组。要收起任务栏，点侧栏右上角的 ×。
-
-四个页签依次为任务动态、待选择、账号与记忆、附件收件箱。手机端中间另有「生成任务」筛选。通过「账号与记忆」筛选账号可查看换号前后的任务轨迹。新回复显示本机接收时间，旧记录仅显示提问时间。
-
-### 回复卡片
-
-点 Markdown 卡片可阅读、看原文、复制或下载。语音支持播放、定位、变速和下载。点选项会把选项文字和上下文作为下一条消息发给 Muse。若有未发送的草稿或附件，请先处理它们。空间卡片在侧栏显示预览，点「原空间」可用生成它的账号进入官网完整页面。跨账号不会转移私有空间的访问权限。
-
-这些回复和选择保存在本机浏览器。发送后续问题时，最近回复的文字、选项和文档摘录可能被带入下一个账号的上下文。需要隔离时先在「对话记忆」中隔开旧消息。单轮最多读取 6 份附件，单份 Markdown 上限 1 MiB，附件合计上限约 20 MiB。官网控件变化或加载失败会影响获取结果。
-
-「对话」只有一条本机会话。按 Enter 发送，Shift + Enter 换行。加号、拖放和粘贴都能添加附件。图片、视频、音频和文档按原文件提交，实际识别能力取决于 Muse 和文件格式。语音输入和朗读使用浏览器能力，语音输入需麦克风权限，可能使用浏览器厂商的在线识别服务。
+「已连接」表示当前账号的消息接收已就绪。工作台检查主聊天、最新旁聊和已绑定的会话。打开最新旁聊可能让官页将其标为已读。其他历史旁聊不一定会自动同步。<br><sub>Connected means the receiver is ready for this account. It checks the main chat, the latest side conversation and linked threads. Opening the latest thread may mark it as read in Muse. Older unlinked threads may need to be opened separately.</sub>
 
 ### 连续语音输入
 
-点麦克风，允许访问设备，看到计时和音量条后开始说话。停顿时无需反复点麦克风。听写意外结束后会尝试续接，接收新文字时保留前文。点「暂停」可修改文字，再点「继续」接着说。点右侧方块结束录入，核对后再发送。
+<sub>Dictation</sub>
 
-听写时，输入框会自动合并被空格拆开的汉字，保留原有标点、换行、英文单词间隔和数字分组。暂停或结束时，浏览器会根据中文句式、语音停顿和识别分段给本次听写补标点。同时结合前后文纠正常见同音错字，例如把「镜头缓慢推禁」改为「镜头缓慢推进」。对「时常」和「时长」这类容易混淆的词，只有浏览器提供可信的备选识别且语境符合时才替换。
+点麦克风开始听写，暂停时可以改字。结束后检查标点和人名，点「还原原文」可撤回本次自动整理。语音识别取决于浏览器，可能需要联网。<br><sub>Start dictation with the microphone and pause to edit. Check names and punctuation before sending. Restore original undoes the latest automatic cleanup. Browser speech recognition may require a network connection.</sub>
 
-整理间距、纠错和补标点在浏览器本地完成，无需安装模型、配置词典或额外调用接口。语音识别本身仍取决于浏览器，可能需要联网。请在发送前核对人名和专有名词。结束后点「还原原文」可恢复本次识别的原始文字、空格和标点。暂停期间手改过文字，撤回仅影响继续听写后的内容。手动编辑草稿或开始下一次录音后，撤回入口消失。录入期间切换到工作台等其他功能会结束录音。
+在支持录音的浏览器里，原声可试听、下载或手动「加为附件」。发送文字不会自动发送原声。刷新或重新录制前先下载要保留的录音。<br><sub>Where recording is supported, you can play, download or explicitly attach the audio. Sending the text alone keeps the recording local. Download it before refreshing or recording again.</sub>
 
-支持录音的浏览器会在当前页面临时保留最近一段原声。听写服务暂时不可用时仍可录音，服务恢复后点「重试听写」继续转写。断线期间的文字可能缺失，重试不会自动补转前面录下的内容。结束后可试听或下载，也可以点「加为附件」再手动发送。WebM 原声作为附件时会在本地转成单声道 WAV，超过 40 MiB 请先下载再分段处理。
+### 文档卡片
 
-原声不会随文字自动发给 Muse。刷新、关闭页面或重新录制前，请下载需要保留的原声。仅支持听写的浏览器无法备份原声。
+<sub>Markdown files</sub>
 
-发送前点附件缩略图即可检查原文件。图片支持切换原尺寸和适应窗口，视频缩略图带有播放标志。点播放标志即可打开播放器，按 Esc 或点 × 关闭。缩略图旁的 × 仅移除当前附件。发送多份素材后，每份素材下方都有各自的操作，例如点第二段视频下方的「续拍」，即可单独引用它。
+<table>
+<tr>
+<td width="58%" valign="top"><img src="task.png" alt="任务摘要中的文档 / Document in a task summary"></td>
+<td width="42%" valign="top"><img src="menu.png" alt="编辑器与导出菜单 / Editor and export menu"></td>
+</tr>
+</table>
 
-发送前可点输入栏的调节图标选择预设、比例与时长。预设会把选定的要求写入发给 Muse 的文字。点击作品下的「修改」「生成视频」或「续拍」可引用该版本。续拍时自动引用的上一份素材可点 × 取消。删除媒体库中的作品后无法继续引用该文件。
+从任务摘要或对话点开 MD 文件。已有预览可以先读，取到原件后才能编辑。右上角「…」可查看源码、复制、下载、导出 PDF 或打印。保存前会检查原版本。<br><sub>Open an MD card from a task or a message. Read the preview while the original loads. Once it arrives you can edit, view the source, copy, download, export a PDF or print. The editor checks the original version before saving.</sub>
 
-本机通过当前浏览器的 IndexedDB 保留消息和上传附件，生成结果引用媒体库文件。点右上角「搜索」或按 Ctrl+K 可按内容、类型、收藏查找消息。左上角「聊天」菜单可导出文字或清空本机记录。清空不删除媒体库或官网记录。发送文字时最多带入最近 12 轮成功对话，引用时还会发送对应附件。账号池可能分配不同账号，请仅使用有权处理这些内容的账号。此记录与官网历史独立。在对话页刷新会恢复草稿和当前视图，并接着查询已有编号的图片、视频任务。持续断网时查询会暂停，恢复网络后按「继续查询」即可，无需重新提交。文字流中断后会提示并尽量保留已收到的内容。在同一会话连接可用时，停止按钮会请求 Muse 停止回复。断线或尚未建立连接时，只能停止本地接收。
+如果原件变了，先下载草稿再重开。标明「本机副本」的修改只保存在本地。删除前核对提示，删除 Muse 原件无法撤销。<br><sub>If the original changed, download your draft before reopening. Edits to a local copy stay on this device. Check the confirmation carefully because deleting the Muse original cannot be undone.</sub>
 
-点击「作品库」可把本机生成结果作为附件。暂停视频后用「取当前帧」添加当前画面。指定版本时建议直接点对应作品的「修改」或「回复」。
+### 定时任务
 
-### 续拍与换号
+<sub>Scheduled tasks</sub>
 
-主聊天里点「续拍」可引用原片并填写下一段动作和新增时长。由 Muse 决定如何生成和交付。以下本机合片和「继续查询」说明适用于独立视频任务或有任务编号的旧版记录。
+<table>
+<tr>
+<td width="42%"><img src="schedule.png" alt="定时任务的权限和运行记录 / Schedule permissions and run history"></td>
+<td>
 
-工作台请 Muse 生成新增段，把拼接留给本机。若返回完整长片，核验通过后直接交付，避免重复拼接。服务检查总时长、抽样比对原片画面并检查音轨。仅收到符合预期时长的续段时，本机使用 FFmpeg 拼接。分辨率或帧率不同会转码适配，缺音轨的一段用静音补齐。长度不符或无法确认原片时报告异常，可到媒体库查看实际返回文件。原片与本机拼接前的续段均保留。
+可以试着发一句“5 分钟后提醒我检查短片结尾，只提醒一次”。收到确认后，在「任务动态」顶部展开「预定任务」。<br><sub>Try asking Muse to remind you once in five minutes to review the ending. After confirmation, expand Scheduled tasks in Task activity.</sub>
 
-**遇到延迟交付时**，先看消息下方的操作。
+点击任务查看时间、权限和运行记录。「在聊天中编辑」会填入任务名称，补充要求后由你发送。可用操作以当前 Muse 账号为准。<br><sub>Select the task to see its time, permissions and run history. Edit in chat fills in the task name. Add your changes and press Send. Available actions depend on the account.</sub>
 
-- 「继续查询」只查原任务。已完成但文件暂未发布、网络中断等情况，请优先使用它。任务动态中也能继续查询。超过两分钟未见新进度时，对话会显示已等待的分钟数。
-- 续拍失败后，若 Muse 稍后交付了独立续段，下载续段并在原消息下点「本机补拼」。选择新增段文件，工作台会检查时长并合成到媒体库。保留原消息引用的原片，原片和续段各自不超过 40 MiB。补拼期间请保持工作台打开。处理仅在本机进行，原服务端任务的失败记录会保留。
-- 若 Muse 已交付完整长片，直接使用该文件。若没有新镜头，补拼无法生成缺失内容。只有确认需要再次消耗额度时才重新发送。
-
-左上角「聊天 → 对话记忆」可固定角色、地点、风格等要求，或让之后的消息不再自动引用早期历史。固定要求另行保存在当前浏览器，需要停止使用时清空该栏再保存。历史隔离不删除文件，明确点击旧作品的「回复」或「续拍」仍会带上所选素材。
-
-跨账号接续时，工作台可带入最近的成功对话，最多 12 轮、历史正文约 14000 字。切换账号不会同步官网记录。出现明确的额度耗尽提示时，工作台会尝试交给其他可用账号，并保留原提示。账号池耗尽时保留消息供重新编辑。
+</td>
+</tr>
+</table>
 
 ## 素材与提示词
 
-点击「试试示例」随机换一条短提示词，点击「撤销」恢复上一版正文。示例由本机 Python 生成，只区分图片和视频，不读取素材，不调用大模型，也不消耗生成额度。本机记录题材、风格和去重指纹，避开最近 16 次的题材及最近 10 次的风格。右侧插画的「使用提示词」仍对应画面本身。
+<sub>STUDIO</sub>
 
-可上传或粘贴素材，使用编号指定角色和出场顺序。最多 10 个文件，单个不超过 40 MiB，合计不超过 100 MiB。单段参考视频最长 120 秒。素材类型、数量和实际生成规格同时受服务端限制。
+创作工作台最多添加 10 个素材，单个不超过 40 MiB，合计不超过 100 MiB。参考视频每段最长 120 秒。实际支持的类型、数量和规格还受 Muse 限制。<br><sub>The studio accepts up to 10 references, 40 MiB per file and 100 MiB in total. Each reference video can be up to 120 seconds. Muse may impose additional limits.</sub>
 
-提示词框下方的「镜头」和「风格」各可选一项。点击胶囊更换选项，点击 × 或再选一次即可清除。标签通过 extra 与补充要求一起提交，正文和字数保持原样。图片模式只提交风格，切回视频会恢复镜头。收藏提示词时也会保存当前标签，点击「使用」可一起恢复。
+<table>
+<tr>
+<td width="45%"><img src="directions.png" alt="镜头与风格选择 / Camera and style controls"></td>
+<td>
 
-提示词收藏和偏好保存在当前浏览器资料中。同一标签页刷新后会尝试恢复文字、镜头、风格、参考文件顺序、素材用途及超时设置。工作台把素材草稿存入当前浏览器的 IndexedDB，超过 24 小时的草稿会在下次打开工作台或更新草稿时清理。移除素材会更新本机草稿，关闭标签页后不能保证找回。
+视频可选「首帧驱动」或「自由参考」。用素材编号指定引用，按 **Ctrl + Enter** 提交。横竖比例和时长可以交给 Muse 决定，也可以指定 4 至 30 秒。<br><sub>Use a starting frame or free references. Insert references by number and press Ctrl + Enter to submit. Leave the aspect ratio and duration to Muse or request 4–30 seconds.</sub>
 
-若出现素材未恢复提示，请先补齐并核对顺序。也可以选择「使用当前素材」或「改为纯文字」。未确认前不会提交新任务。续拍只允许一段视频原片，其他参考可以使用图片。按 Ctrl + Enter 提交。
+镜头和风格各选一项，点 × 清除。收藏提示词会保留选择。图片模式只用风格，切回视频时恢复镜头。<br><sub>Pick one camera move and one style. Clear either with ×. Favorites retain both settings. Image mode uses only style and restores the camera move when you return to video.</sub>
+
+</td>
+</tr>
+</table>
+
+### 续拍与换号
+
+<sub>Extending a clip</sub>
+
+只保留一段视频原片，在该版本下点「续拍」。时长填写要增加的秒数。取得独立续段后工作台会尝试自动拼接，用「回看接点」检查衔接。<br><sub>Keep one source clip, choose Extend under it and enter the number of seconds to add. The studio tries to join a separate extension automatically. Replay the cut to check continuity.</sub>
+
+如果续段稍后单独到达，下载后在原消息下选「本机补拼」。原片和续段各不超过 40 MiB，处理时保持页面打开。已收到完整成片时无需再拼接。<br><sub>If the segment arrives later, download it and use Join locally under the original message. Keep the page open and each file within 40 MiB. A finished video needs no further joining.</sub>
 
 ## 切换预览作品
 
-创作工作台的预览画面下方有三个导航按钮。左箭头查看上一条较早的作品，右箭头查看下一条较新的作品。中间的数字显示当前序号和作品总数。点击「最新」会刷新本机作品库，直接跳到最新的图片或视频。
+<sub>LIBRARY</sub>
 
-切换后，放大、用作参考和下载都对应当前作品。导航按钮获得焦点时也可以按键盘左右方向键切换。首尾箭头自动变灰，长文件名可悬停查看全文。
+<table>
+<tr>
+<td width="47%"><img src="preview.png" alt="作品选择与下载 / Browse and download artwork"></td>
+<td>
+
+用左右箭头浏览图片和视频。「最新」会刷新列表并跳到刚入库的作品。点「用作参考」开始下一版，或暂停视频后「取当前帧」。<br><sub>Browse images and videos with the arrows. Latest refreshes the library and shows the newest item. Use a work as a reference or pause a clip to capture the current frame.</sub>
+
+聊天中收到的原图取回后才入库。缩略图、视频封面和上传参考不会当作最终作品。<br><sub>Chat images enter the library once the originals are retrieved. Thumbnails, video covers and uploaded references do not count as finished work.</sub>
+
+</td>
+</tr>
+</table>
 
 ## 任务状态
 
-打开「任务记录」，点击提示词右侧的双纸张按钮即可复制该任务保存的完整提示词。列表里的省略号只影响显示，复制时保留换行和空格。图标短暂变成绿色对勾表示复制成功。没有提示词的任务显示「—」。
+<sub>TASK ACTIVITY</sub>
 
-| 显示 | 解释 |
+「任务动态」可以展开每一步，查看说明、子任务和附件。「任务记录」里可以复制完整提示词。刷新页面后优先用原任务编号继续查询。<br><sub>Open Task activity to inspect each step, subtask and attachment. Copy the full prompt in Task history. After a refresh, check the existing task ID first.</sub>
+
+| 当前提示<br><sub>Status</sub> | 怎么处理<br><sub>What to do</sub> |
 | --- | --- |
-| 等待空闲账号 | 排队时间与生成时限分别计算。可在系统设置调整排队时限。 |
-| Muse 正在预热 | 已创建本地任务，连接就绪后再发送。若预热超时且明确显示「未发送」，可以重新发送一次。 |
-| 等待 Muse 恢复连接 | 已尝试发送，继续核对原消息。预热期间不会因经过 90 秒就重发。 |
-| 等待 Muse 确认送达 | 已尝试发送，暂未观察到回复。只看到停止按钮也不能证明已成功生成。 |
-| 发送失败 | 本条消息旁的失败标记持续出现约 2 秒后结束等待，保留原文和附件供手动重发。 |
-| 已收到 Muse 回复 | 继续等待媒体卡片。回复可能是状态说明或拒绝，不能视作生成成功。 |
-| 正在取回作品 | 检查成片并保存，工作台只在取得文件后报告成功。 |
+| 等待空闲账号<br><sub>Queued</sub> | 在设置里检查排队时限。<br><sub>Check the queue timeout in Settings.</sub> |
+| 未确认送达<br><sub>Delivery unconfirmed</sub> | 先核对 Muse 原会话。重发可能重复计费。<br><sub>Check the original thread before resending to avoid a second charge.</sub> |
+| 已收到 Muse 回复<br><sub>Reply received</sub> | 文字可能先到。检查媒体卡片和任务步骤。<br><sub>Text may arrive first. Check the media card and task steps.</sub> |
+| 正在取回作品<br><sub>Retrieving media</sub> | 等文件保存完再下载。<br><sub>Wait for the local copy before downloading.</sub> |
 
-消息下方的「仍在发送中」表示 Muse 还在等待确认。连接恢复后，如果本条收到回复，提示会自动消失。红色「未确认送达」表示结果不明。将鼠标移到本地超时提示上可查看原因。工作台不会因此自动重发、切换账号或调整网络设置。
+<p align="center"><img src="progress.png" width="390" alt="等待视频结果 / Waiting for a video"></p>
 
-可以继续发送新消息。后续消息收到回复不会改变旧消息的标记。确认原任务没有生成后，点「重新发送」会在末尾新建一条消息，沿用原文、附件和生成参数，并保留输入框里的草稿。只想改部分要求时点「重新编辑」。如果原任务已经被接收，重新发送可能再次消耗额度。
+主聊天的等待提示不会结束接收。API 调用有独立时限。关闭标签页后本机服务仍可能运行，重启服务或关机会中断运行中的任务。<br><sub>A chat wait notice leaves the receiver active. API calls have separate timeouts. The service may keep running after a tab closes. Restarting it or shutting down interrupts active jobs.</sub>
 
-新会话连续约 90 秒没有处理信号，且没有明确的新消息时，工作台可能停止等待。总等待时限仍然有效。本轮捕获到的 Muse 拒绝信息会按原文显示。断网或延迟回包时，无法保证服务端只计算一次。遇到结果不明确的情况，请先核对原对话和任务记录。
+## 切换账号
 
-从侧栏返回工作台可查看进度。刷新页面不会重新提交已经取得编号的任务。关闭浏览器后本地服务可继续运行，关机或重启服务会中断正在运行的任务。
+<sub>ACCOUNTS</sub>
+
+![账号池与当前连接 / Account pool and active connection](accounts.png)
+
+点目标行的「切换账号」。连接成功后，新任务会优先使用这个账号，原来的额度冷却和自动换号规则继续生效。已绑定的会话与文件保留原账号归属。<br><sub>Select Switch account on the desired row. Once connected, new jobs prefer that account. Cooldowns and automatic switching still apply. Existing threads and files stay linked to their owners.</sub>
+
+**只把可以共享素材的账号放在同一池里。** 额度耗尽后，接续任务可能向另一个账号重新提交请求、上下文、原件和已确认的补充内容。私人记忆、远端工作区与渲染进度不会迁移。<br><sub>Only pool accounts that may share files. After a quota limit, a handoff may submit the request, context, source files and confirmed follow-ups to another account. Private memories, remote workspaces and rendering progress do not transfer.</sub>
+
+## 更新与备份
+
+<sub>UPDATES & BACKUPS</sub>
+
+「一键更新」检查 GitHub 正式版。想用主分支的新功能，请在任务结束后备份并退出后台，再用新版源码覆盖程序文件，保留 `.local`，重新运行 **Start.cmd**。<br><sub>One-click updates check GitHub Releases. To use the latest main branch, finish active tasks, back up your data and stop the service. Replace the application files, keep <code>.local</code> and run <code>Start.cmd</code> again.</sub>
+
+源码版作品默认放在 `.local/muse2api-main/data/media`。换电脑前另存作品。不要分享整个运行目录，其中含登录会话和密钥。<br><sub>Source installs store media in the folder above. Back up your work separately before moving computers. The runtime directory contains credentials and should stay private.</sub>
 
 ## 旧桌面版迁移
 
-直接从源码运行或使用它创建的快捷方式，无需额外同步。若已有独立安装在 %LOCALAPPDATA% 下的旧桌面版，旧更新器可能跳过页面入口和服务入口。首次迁移需要一次完整同步，之后两种启动方式使用同一更新清单。
+<sub>OLDER DESKTOP INSTALLATIONS</sub>
 
-在已安装依赖的源码目录中打开 PowerShell。以下第一条仅读取文件，能在服务运行时用来核对差异。第二条只适用于已停止后台的旧桌面版，请先备份本机数据并确认没有任务正在进行。若存在自行修改的文件，请先核对差异。
+只适用于早期独立安装在 `%LOCALAPPDATA%` 的桌面版。新安装和它生成的快捷方式共用同一套文件，无需迁移。<br><sub>Only older standalone desktop installations under <code>%LOCALAPPDATA%</code> need migration. A new installation and its shortcut already share the same files.</sub>
+
+先在源码目录运行第一条命令检查差异。确认备份并停止旧后台后，才运行第二条。<br><sub>Run the first command in the source folder to inspect differences. Back up the old installation and stop its service before running the second.</sub>
 
 ~~~powershell
 .\.venv\Scripts\python.exe sync_runtime.py
 .\.venv\Scripts\python.exe sync_runtime.py --apply
 ~~~
 
-迁移会备份并替换清单内的工作台文件，在终端打印备份位置。它不会迁移账号、安装依赖或覆盖外部引擎。旧版需要兼容的引擎和 Python 依赖。重新打开原快捷方式后再次运行第一条命令。若需撤销，停止后台，将备份中的文件按原有目录结构复制回桌面版目录。
-
-独立的源码目录和原桌面目录默认使用相同端口，不能同时占用。请勿把不同安装的服务或账号资料目录互相覆盖。
-
-## 更新与备份
-
-- 「一键更新」只检查 MuseVideo2API 的 GitHub 正式版。等任务结束再确认安装。工作台校验发布文件、备份并重启，保留本机账号、作品与原生成服务版本。安装文件写入失败时会尝试回滚。依赖变化时请按新版安装说明操作。
-- Git 安装的工作台可在退出后台后执行 git pull --ff-only，再运行 Start.cmd。ZIP 用户可以备份后将新版源码覆盖到原目录，保留 .local。请勿把不同电脑的账号数据打包分享。
-- .local 下保存服务、配置、浏览器资料、日志和本机作品。作品位于 .local/muse2api-main/data/media。需要迁移时，请先停止任务，单独备份作品和必要的私有配置。
-- 仅退出工作台标签页不会停止后台。需要完全停止时，在任务管理器「详细信息」启用命令行列，核对当前项目路径，只结束对应的 host.py serve 进程。勿结束其他 Python 工程。
+迁移只更新工作台文件，备份位置会打印到终端。原账号、依赖和生成服务不会迁移。回退时先停后台，再按原目录结构复制备份。<br><sub>Migration replaces only studio files and prints the backup location. It does not move accounts, dependencies or the backend. To roll back, stop the service and restore the backup with its folder structure intact.</sub>
 
 ## 常见问题
 
-**双击后提示找不到 Python**<br>
-在 PowerShell 中运行 py -3.12 --version。若没有安装 3.12 x64，请从 Python 官网安装并保留启动器。
+<sub>TROUBLESHOOTING</sub>
 
-**安装时校验失败**<br>
-确认可以访问 codeload.github.com 和 pypi.org。重新运行 Start.cmd。请勿跳过校验或用未知压缩包替换依赖。
+**启动失败**　用 `py -3.12 --version` 检查 Python。确认能访问 GitHub 与 PyPI，然后重试。不要跳过安装校验。<br><sub>If startup fails, check Python with the command above and verify GitHub and PyPI connectivity. Retry without skipping integrity checks.</sub>
 
-**端口被占用**<br>
-同一电脑不要同时运行两个相同端口的实例。可在项目目录用 PowerShell 执行以下命令。更换端口后需同步扩展地址，下次也要使用相同端口启动。
+**端口占用**　先确认工作台是否已经运行。需要换端口时，在 PowerShell 中运行下面两行，并更新扩展地址。<br><sub>If the port is busy, check for an existing instance. To change ports, run these lines in PowerShell and update the extension URL.</sub>
 
 ~~~powershell
 $env:MV_LOCAL_PORT = '18675'
 .\Start.cmd
 ~~~
 
-**工作台提示未授权**<br>
-先用 Start.cmd 重新打开。重置 API 密钥会使旧客户端失效，需要同步更新本机应用和已连接的扩展。
+**未授权或生成失败**　从启动器重新打开，检查账号、额度与网络。如已重置密钥，请同步更新扩展和调用脚本。<br><sub>For authorization or generation errors, reopen through the launcher and check the account, quota and network. Update the extension and scripts after rotating a key.</sub>
 
-**网页能打开，生成却一直失败**<br>
-在账号池验证会话和额度，检查当前网络是否可正常访问 Muse。不要在任务送达情况未明时连续提交。反馈故障时只提供去除个人数据后的症状和版本。
+[返回首页](../README.md) · [本机 API](API.md)<br><sub>[Home](../README.md) · [Local API](API.md)</sub>

@@ -1,10 +1,23 @@
-# 本机 API 快速入门
+# 本机 API
 
-先在「账号池」确认至少一个账号可用。在「系统设置」复制密钥，将它放进本地进程的 MUSE_API_KEY 环境变量中。不要将密钥写入源码、截图或公开的 Issue。
+<sub>LOCAL HTTP API</sub>
+
+在「账号池」确认至少一个账号可用。从「系统设置」复制密钥，放入本地进程的 `MUSE_API_KEY` 环境变量。服务地址和参数以当前安装的「接入文档」和 `/openapi.json` 为准。<br><sub>Check that at least one account is available. Copy the key from Settings into the local process environment as <code>MUSE_API_KEY</code>. See the API page and <code>/openapi.json</code> on your installation for the active address and schema.</sub>
+
+| 方法与路径<br><sub>Endpoint</sub> | 用途<br><sub>Purpose</sub> |
+| --- | --- |
+| `POST /v1/videos` | 创建视频任务<br><sub>Create a video job</sub> |
+| `GET /v1/videos/{id}` | 查询状态与成片地址<br><sub>Check status and get the output URL</sub> |
+| `POST /v1/images/tasks` | 异步生成图片<br><sub>Queue an image job</sub> |
+| `POST /v1/chat/completions` | 多模态对话<br><sub>Chat with text and media</sub> |
 
 ## 提交一次，按编号查询
 
-下面的例子只执行一次创建请求。它会消耗真实生成额度。如中断查询，请保留打印的任务编号，在「任务记录」查看结果，避免重新运行创建步骤。
+<sub>SUBMIT ONCE AND POLL BY ID</sub>
+
+以下 Python 示例需要 `requests`，会实际消耗生成额度。若查询中断，保留打印的编号，先在「任务记录」核对。重复运行会创建新任务。<br><sub>This example requires the Python <code>requests</code> package and uses real generation quota. If polling stops, look up the printed ID in Task history before running the script again. Each run creates a new job.</sub>
+
+示例提示词是“一艘纸船漂过平静的湖面，低机位跟拍，自然水声。”<br><sub>The prompt asks for a low tracking shot of a paper boat drifting across a calm lake, with natural water sounds.</sub>
 
 ~~~python
 import os
@@ -47,22 +60,33 @@ else:
 
 ## 参数与行为
 
-| 字段 | 说明 |
+<sub>REQUEST FIELDS</sub>
+
+| 字段<br><sub>Field</sub> | 说明<br><sub>Usage</sub> |
 | --- | --- |
-| prompt | 画面描述、主体动作、声音和镜头要求 |
-| duration | 可选，4 到 30 秒的整数。省略时由 Muse 根据提示词决定，续拍时表示新增长度 |
-| aspect_ratio | 例如 16:9 或 9:16。自动适配时省略该字段，也不要传 size |
-| images | 按引用顺序提供素材的 data URL 数组，编码后的请求体会大于原始文件 |
-| video_mode | 有参考视频时可选 edit 或 extend，extend 的 duration 指新增秒数，返回完整合片 |
-| extra | 补充要求，可留空 |
+| `prompt` | 描述主体、动作、声音和镜头。<br><sub>Describe the subject, motion, sound and camera.</sub> |
+| `duration` | 可选整数，4 至 30 秒。省略时交给 Muse 决定。<br><sub>Optional integer from 4 to 30 seconds. Omit to let Muse decide.</sub> |
+| `aspect_ratio` | 如 `16:9` 或 `9:16`。自动适配时同时省略此项和 `size`。<br><sub>Use a ratio such as 16:9 or 9:16. For automatic sizing, omit both this field and <code>size</code>.</sub> |
+| `images` | 按顺序提供素材的 data URL 数组。编码会增加请求体积。<br><sub>Supply an ordered array of data URLs. Encoding increases the request size.</sub> |
+| `video_mode` | 使用参考视频时可选 `edit` 或 `extend`。<br><sub>Choose edit or extend when providing a video reference.</sub> |
+| `extra` | 补充要求，可留空。<br><sub>Optional additional instructions.</sub> |
 
-工作台的状态来自页面观察。progress 字段不表示精确的渲染百分比。服务端接口及可选参数以本机 /openapi.json 为准。不要向浏览器页面、第三方域名或公开代码仓库发送本机密钥。
-
+`progress` 根据页面反馈更新，无法精确表示渲染百分比。`quota_wait` 表示正在处理额度限制，`quota_switches` 记录本任务因此换号的次数。继续查询原编号即可。<br><sub>Progress reflects observed page activity. During a quota wait, keep polling the same ID. The switch count reports how many account handoffs the quota limit caused.</sub>
 
 ### 续拍结果
 
-向 POST /v1/videos 提交 video_mode 为 extend 的请求时，第一段视频是原片。轮询返回 completed 后，result.url 和 /v1/videos/{id}/content 指向完整成片。extension 对象包含 source、added、total（均为秒）、anchors（附加参考帧数）和 method（muse 表示 Muse 合成，copy 表示本地拼接并复制视频流，normalize 表示本地统一规格后拼接）。客户端不应再次拼接。quota_wait 表示正处理额度不足，quota_switches 为本任务因额度换号的次数。继续查询原编号即可。
+<sub>Extended clips</sub>
+
+选 `extend` 时，第一段视频是原片，`duration` 为新增秒数。完成后 `result.url` 和 `/v1/videos/{id}/content` 指向完整成片，无需再次拼接。<br><sub>In extend mode, the first video is the source and duration specifies the seconds to add. Both output locations return the joined video. Use it directly.</sub>
+
+`extension` 中的 `source`、`added`、`total` 分别表示原片、新增段和总时长，单位为秒。`anchors` 是附加参考帧数。`method` 为 `muse`、`copy` 或 `normalize`。<br><sub>The extension object reports source, added and total seconds, plus the number of anchor frames. The method identifies a Muse join, a local stream copy or a local join after format conversion, respectively.</sub>
 
 ### 本机补拼
 
-在已有原片和迟到的独立续段时，以本机密钥调用 `POST /studio-join`。请求体为 multipart/form-data，文件字段为 `original` 和 `segment`，可选查询参数 `seconds` 指定预期新增时长。原片不超过 120 秒，每个文件不超过 40 MiB。成功时返回 `result.url` 和 `extension`，只生成本机作品，不提交云端任务。并发补拼会返回 409，时长或内容不符会返回 422。调用前请确认两个文件属于同一项目。
+<sub>Joining a late segment</sub>
+
+用本机密钥向 `POST /studio-join` 提交 `multipart/form-data` 文件字段 `original` 和 `segment`。可用查询参数 `seconds` 指定预期新增时长。原片最长 120 秒，单个文件不超过 40 MiB。<br><sub>Authenticate locally and submit both files as multipart form data. The optional seconds query parameter sets the expected extension length. The source may be up to 120 seconds and each file up to 40 MiB.</sub>
+
+成功返回 `result.url` 和 `extension`，不创建云端任务。并发补拼返回 `409`，时长或内容不符返回 `422`。请先确认两段属于同一项目。<br><sub>A successful local join returns the result URL and extension metadata without starting a cloud job. A concurrent join returns 409. A duration or content mismatch returns 422. Check that the clips belong together.</sub>
+
+[返回首页](../README.md) · [使用手册](GUIDE.md)<br><sub>[Home](../README.md) · [User guide](GUIDE.md)</sub>

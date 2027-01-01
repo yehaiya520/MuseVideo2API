@@ -1,42 +1,29 @@
 <p align="center">
-  <img alt="MuseVideo2API · 从分镜到成片，海上白帆的 5 秒原片与 5 秒续拍" src="docs/cover.png" width="100%">
+  <img src="docs/cover.png" width="100%" alt="MuseVideo2API · 从分镜到成片 / From storyboard to final cut">
 </p>
 
-<h1 align="center">MuseVideo2API</h1>
-
-<p align="center"><strong>把 Muse 对话、图片创作、视频续拍和作品管理放在同一个 Windows 工作台里。</strong></p>
 <p align="center">
-  <a href="https://github.com/yehaiya520/MuseVideo2API/archive/refs/heads/main.zip"><strong>下载源码 ZIP</strong></a> ·
-  <a href="#快速开始">快速开始</a> ·
-  <a href="#从分镜到成片">功能图览</a> ·
-  <a href="docs/GUIDE.md">使用手册</a> ·
-  <a href="docs/API.md">API 示例</a> ·
-  <a href="https://github.com/yehaiya520/MuseVideo2API/issues">反馈问题</a>
+  <strong>在 Windows 上用 Muse 改图、拍片、续拍。</strong><br><sub>Edit images and extend video clips with Muse on Windows.</sub>
 </p>
 
-想把一张图变成短片，可以先在 **对话** 里改图、定分镜，再到 **创作工作台** 选画幅和镜头。收到成片后，直接取帧、续拍或下载。已有脚本也能通过本机 HTTP API 提交任务、查询进度和取回作品。
+<p align="center">
+  <a href="https://github.com/yehaiya520/MuseVideo2API/archive/refs/heads/main.zip"><strong>源码</strong></a> · <a href="#快速开始">安装</a> · <a href="docs/GUIDE.md">手册</a> · <a href="docs/API.md">API</a> · <a href="CHANGELOG.md">更新</a><br><sub><a href="https://github.com/yehaiya520/MuseVideo2API/archive/refs/heads/main.zip">ZIP</a> · <a href="#快速开始">Setup</a> · <a href="docs/GUIDE.md">Guide</a> · <a href="docs/API.md">API</a> · <a href="CHANGELOG.md">Changelog</a></sub>
+</p>
 
-![深色创作工作台，左侧设置提示词、镜头、风格、画幅和时长，右侧预览海上白帆短片并浏览最近作品](docs/studio.png)
+![创作工作台，左侧调镜头，右侧看成片 / Studio controls and video preview](docs/studio.png)
 
-| 你想做什么 | 从哪里开始 |
-| --- | --- |
-| 用图片、视频和声音描述一个镜头 | [排列参考素材](#从分镜到成片) · [设置镜头与风格](#设置镜头与风格) |
-| 边生成边补充，接收 Muse 主动消息 | [对话与主动消息](#对话与主动消息) · [定时任务](#定时任务) |
-| 找出哪一步生成了视频或交付了文档 | [任务动态与续拍](#任务动态与续拍) · [Markdown 编辑器](#markdown-编辑器) |
-| 找到刚画的图，接着做下一版 | [原图与作品库](#原图与作品库) · [切换账号](#跨账号任务接续) |
-
-> **使用条件**　Windows 10 / 11 x64、Python 3.12、Chrome 或 Edge。本项目是非官方客户端，源码免费开放。生成由 Muse 云端完成，需要自己的可用账号，受账号额度与服务规则约束。
->
-> **配图说明**　帆船与热气球来自项目此前公开的生成测试。界面截图使用本版 WebUI 和演示数据，账号、对话、定时任务与镜头表用于说明操作。实际回复、控件与生成结果取决于 Muse。
+**MuseVideo2API** 是一款非官方的 Windows 本地工作台。用浏览器操作，或者从脚本调用本机 HTTP API。工作台免费，图片和视频由 Muse 云端生成，使用你自己账号的额度。<br><sub>MuseVideo2API is an unofficial Windows client with a browser interface and a local HTTP API. The app is free. Muse generates images and videos in the cloud using your account’s allowance.</sub>
 
 ## 快速开始
 
-1. 安装 [Python 3.12 x64](https://www.python.org/downloads/windows/)，保留 Python Launcher。准备好 Chrome 或 Edge。
-2. [下载主分支源码 ZIP](https://github.com/yehaiya520/MuseVideo2API/archive/refs/heads/main.zip)，解压到可写的短路径，例如 `D:\Apps\MuseVideo2API`。
-3. 双击 **Start.cmd**。首次启动会创建独立环境、安装依赖、校验生成服务，并自动打开工作台。以后可从桌面快捷方式启动。
-4. 打开 **账号导入**，按页面指引连接自己的 Muse 账号。回到 **创作工作台**，点击「试试示例」，选 5 秒并生成。
+<sub>QUICK START</sub>
 
-也可以用 Git 安装。
+1. 安装 [Python 3.12 x64](https://www.python.org/downloads/windows/)，保留 Python Launcher。准备好 Chrome 或 Edge。<br><sub>Install Python 3.12 x64 with the Python Launcher on Windows 10 or 11. Have Chrome or Edge installed.</sub>
+2. [下载源码](https://github.com/yehaiya520/MuseVideo2API/archive/refs/heads/main.zip)，解压到可写目录，双击 **Start.cmd**。首次启动需要访问 GitHub 和 PyPI。<br><sub>Extract the ZIP to a writable folder and double-click <code>Start.cmd</code>. The first launch needs access to GitHub and PyPI.</sub>
+3. 打开「账号导入」，按提示连接 Muse，在「账号池」点「测试」。回到工作台，点「试试示例」就能开始。<br><sub>Open Account Import, connect Muse, then select Test in the account pool. Back in the studio, choose Try an example.</sub>
+
+<details>
+<summary>用 Git 安装<br><sub>Install with Git</sub></summary>
 
 ~~~powershell
 git clone https://github.com/yehaiya520/MuseVideo2API.git
@@ -44,191 +31,40 @@ cd MuseVideo2API
 .\Start.cmd
 ~~~
 
-首次安装需要访问 GitHub 和 PyPI。仅发布源码，仓库里不含 Windows 可执行程序、用户账号或预设密钥。遇到端口冲突、下载失败或登录问题，请查看[排查步骤](docs/GUIDE.md)。
-
-## 一套源码，两种启动方式
-
-从 2.6.0 起，源码启动和桌面快捷方式共用相同的八个页面、后台入口、会话处理和更新清单。GitHub 只分发源码。首次运行后，直接使用桌面快捷方式即可。已安装的旧桌面版请参阅[迁移与校验](docs/GUIDE.md#旧桌面版迁移)。
-
-两份独立安装各自保留本机数据。核对版本时，可以检查 21 个共享文件的 SHA-256，详见[统一部署与验收](docs/UNIFIED.md)。
-
-## 从分镜到成片
-
-### 先把参考素材排好
-
-在对话输入框里，**单击**图片或视频就能预览，**按住左键拖动**可调整顺序。比如先放两张水彩参考图，再放视频，就能在提示词里分别说明画面质感和镜头运动。也可以只发附件，或用麦克风输入文字。
-
-![对话输入框，两张热气球参考图和一段帆船视频按顺序排在提示词上方](docs/tray.png)
-
-**想只改一处细节？** 在目标图片下点「修改」，输入“把热气球改为深蓝色”，再用「对比」核对改动。下图是一次实际改图的前后版本。
-
-![水彩热气球改图前后的橙色和深蓝色版本](docs/editing.png)
-
-[附件排序与单击预览](docs/ATTACHMENT_ORDER.md) · [原件收发](docs/原件收发与验收.md) · [语音输入](docs/GUIDE.md#连续语音输入)
-
-### 设置镜头与风格
-
-<table>
-<tr>
-<td width="43%"><img src="docs/directions.png" alt="提示词下方已选缓慢推近和电影胶片，风格面板展开六种选项"></td>
-<td>
-
-**先写画面，再选拍法。** 试试这条提示词。
-
-> 清晨的海面泛起金色微光，一艘白帆缓缓驶向远方。镜头贴近水面推进，保留帆布鼓起的细节和自然的水声。
-
-在提示词下选择「缓慢推近」和「电影胶片」。镜头和风格各选一项，点 × 清除。收藏提示词时会一起保存。
-
-画幅与时长可交给 Muse 决定，也可以指定画幅和 4 至 30 秒的目标时长。
-
-</td>
-</tr>
-</table>
-
-| 创作目标 | 操作 |
-| --- | --- |
-| 从一幅画开始拍 | 上传图片，选「首帧驱动」，描述接下来的动作。 |
-| 保留画风，重新构图 | 选「自由参考」，点击素材编号，将引用插入提示词。 |
-| 修改或延续已有视频 | 从媒体库选择原片，按需要选「视频编辑」或「视频续拍」。 |
-| 先画分镜再做视频 | 切换到图片生成，预览结果后点「用作参考」。 |
-
-### 对话与主动消息
-
-在「对话」里查看当前连接账号、Muse 回复和右侧任务动态。Muse 发来选项时，**点击选项会作为下一条消息发送**。若还要补充要求，可以继续输入文字或追加附件。
-
-![浅色对话页，左侧为 Markdown 卡片及两个可选结尾，右侧显示已连接的演示账号、预定任务和今日动态](docs/chat.png)
-
-- **主动来信**　接收当前已连接账号的主聊天消息，并检查最新旁聊及已绑定会话。切换成功后，主动接收转向新账号。未绑定的全部历史旁聊不会同时常驻监听。
-- **迟到的附件**　文字、排版、选项和媒体可能分批到达。工作台的等待时长提示不会停止接收。网络中断和原件下载会影响到达时间。
-- **历史与补充**　可搜索消息、重新编辑、查看补充内容的送达状态。通过「对话记忆」保留人物设定，也可以从某一轮隔开早期上下文。
-
-[连接机制与适用范围](docs/CONNECTED_INBOX.md) · [回复控件与步骤视频](docs/NATIVE_REPLY_CONTROLS.md) · [中断恢复](docs/REPLY_RECONNECT.md)
-
-### 任务动态与续拍
-
-想让白帆继续驶入晨雾，在原片下点「续拍」，描述运动方向。工作台会尽量带上尾帧和开场参考帧，收到新增片段后在本机拼接。用「回看接点」检查前后两个镜头是否连贯。
-
-![续拍任务详情，左侧显示主流程步骤，右侧摘要附带可播放的帆船视频和定位到消息按钮](docs/continuation.png)
-
-打开右侧「任务动态」，选择任务，再点左侧步骤。可查看该步的说明、子智能体记录以及随步骤交付的媒体。点「定位到消息」回到原对话。需要沿用旧提示词时，在「任务记录」中直接复制完整内容。
-
-<details>
-<summary><strong>已经收到文字，视频还没出现，该怎么查？</strong></summary>
-
-<table>
-<tr>
-<td width="43%"><img src="docs/progress.png" alt="已收到 Muse 回复，仍在等待视频结果"></td>
-<td>
-
-先查看「准备、送达、生成、取回」中的当前阶段。文字已到时，视频可能还在处理。
-
-- 有「继续查询」时，优先查询原编号。
-- 出现「未确认送达」时，先核对原会话，避免重复提交。
-- 已拿到迟到的独立续段时，可用「本机补拼」接回原片。
-
-[查看任务状态与恢复条件](docs/GUIDE.md#任务状态)
-
-</td>
-</tr>
-</table>
 </details>
 
-### Markdown 编辑器
+## 从一张图开始
 
-从聊天或任务步骤点击同一份 Markdown 卡片，可以在右侧阅读镜头表，左侧保留对话。**已有预览会先显示，取得原件后再开放编辑。** 保存前会核对原文件是否发生变化。
+<sub>FROM STILL TO VIDEO</sub>
 
-![左侧保留对话和文档卡片，右侧打开晨光镜头表，显示标题、时间表格、剪辑备注和编辑工具栏](docs/editor.png)
+在对话里点图片下的「修改」，说一句“把热气球改成深蓝色”。选好版本，点「生成视频」，再描述它怎么动。<br><sub>Choose Edit under an image and ask Muse to turn the balloon indigo. Pick the version you like, select Generate video and describe the motion.</sub>
 
-<table>
-<tr>
-<td width="60%" valign="top"><img src="docs/task.png" alt="已完成任务摘要中的镜头表文档卡片"><br><strong>从任务找到文件</strong><br>打开有附件的步骤或完成摘要，点击带预览的 MD 卡片。若暂时无法取回原件，可以保留预览并重新读取。</td>
-<td width="40%" valign="top"><img src="docs/menu.png" alt="文档更多操作菜单提供查看源代码、复制、下载、下载为 PDF、打印和删除"><br><strong>编辑与交付</strong><br>在正文中编辑文字、设置列表和调整标题。通过「更多操作」查看源码、下载原文、导出 PDF 或打印。</td>
-</tr>
-</table>
+![热气球改色前后 / The same balloon in orange and indigo](docs/editing.png)
 
-[任务文档读取与验收](docs/MD_TASK_OPEN_ACCEPTANCE.md)
+**多份参考素材可以一起发。** 单击缩略图预览，按住左键拖动排序。比如前两张图定画风，第三段视频定运镜。<br><sub>Send several references together. Click a thumbnail to preview it or drag to reorder. Here the first two images set the style and the video shows the camera movement.</sub>
 
-### 定时任务
+![两张参考图与一段视频 / Two image references and a video](docs/tray.png)
 
-<table>
-<tr>
-<td width="39%"><img src="docs/schedule.png" alt="定时任务详情显示执行时间、权限、运行记录、在聊天中编辑、立即运行和删除"></td>
-<td>
+## 在对话里跟进
 
-在支持定时任务的 Muse 账号里，可以试试下面这条消息。
+<sub>CHAT & TASKS</sub>
 
-> 5 分钟后提醒我复核《晨光》终剪，检查第 5 秒的续拍接点。只提醒一次。
+生成过程中可以继续补充要求。连接当前账号后，工作台也会接收 Muse 主动发来的消息。回复里的选项可以直接点，选中的内容会发给 Muse。<br><sub>Add details while a task runs. The connected account can receive messages initiated by Muse. Clicking a reply option sends that choice to Muse.</sub>
 
-在「任务动态」顶部展开「预定任务」，查看执行时间、权限和运行记录。官版返回聊天卡片时，也可从卡片进入。
+![聊天、文档卡片和任务动态 / Chat, document cards and task activity](docs/chat.png)
 
-**在聊天中编辑** 会把任务名称填入输入框。补充修改要求后，由你发送。「立即运行」和「删除」按官版当前可用操作显示。
+**续拍一段，回看接点。** 在原片下点「续拍」，说清下一镜要发生什么。收到独立续段后，工作台会尝试在本机拼接。打开右侧「任务动态」，可以查看步骤、播放随步骤返回的视频，或跳回原消息。<br><sub>Choose Extend under the clip and describe the next shot. When Muse returns a separate segment, the studio tries to join it locally. Open Task activity to inspect a step, play its video or jump back to the conversation.</sub>
 
-[定时任务的支持范围](docs/NATIVE_SCHEDULES.md)
+![五秒原片加五秒续拍，任务详情中预览成片 / A five-second clip and a five-second extension in Task activity](docs/continuation.png)
 
-</td>
-</tr>
-</table>
+**镜头表也能直接改。** 点击对话或任务里的 Markdown 卡片，在右侧读原文、改标题和列表，或者导出 PDF。<br><sub>Open a Markdown card in chat or task details to read the original, edit headings and lists, or export a PDF alongside the conversation.</sub>
 
-### 原图与作品库
+![聊天旁的 Markdown 编辑器 / Editing a shot list alongside chat](docs/editor.png)
 
-<table>
-<tr>
-<td width="47%"><img src="docs/preview.png" alt="预览区显示第二件作品靛蓝热气球，底部可切换作品或跳转到最新入库的帆船视频"></td>
-<td>
+[查看定时任务、账号切换与原图下载](docs/GUIDE.md) · [用 Python 提交视频任务](docs/API.md)<br><sub>[Schedules, account switching and original files](docs/GUIDE.md) · [Submit a video job with Python](docs/API.md)</sub>
 
-Muse 在聊天里交付的原图取回后会进入作品库。创作工作台的预览区同时支持图片和视频。用左右箭头查看相邻作品，点「最新」刷新并跳到新入库的作品。需要沿用某个画面时，选择「用作参考」或在视频中「取当前帧」。
+---
 
-下载时区分预览缩略图与原件。上传参考、过程图、视频封面不会因为出现在聊天里自动成为最终作品。
+截图中的账号和对话为演示数据。帆船短片与热气球来自实际生成测试。请勿在 [Issues](https://github.com/yehaiya520/MuseVideo2API/issues) 中公开账号凭据或私人素材。<br><sub>Accounts and conversations shown here are examples. The sailboat clip and balloon images came from generation tests. Keep credentials and private media out of public issues.</sub>
 
-</td>
-</tr>
-</table>
-
-[原图交付核查](docs/IMAGE_ORIGINAL.md) · [聊天图片入库](docs/CHAT_IMAGE_LIBRARY.md) · [预览导航](docs/PREVIEW_NAV.md)
-
-## 跨账号任务接续
-
-账号池顶部显示当前连接的账号。点目标行的「切换账号」，核对成功后会临时优先使用它。手动选择不会锁死账号，也不会改变启用状态和排序。
-
-![深色账号池页，顶部显示当前连接的晨光工作室，下方列出三个演示账号及切换入口](docs/accounts.png)
-
-当 Muse 明确报告额度已用完，工作台会在当前任务内重新分配可用账号。文字、上传原件、绘图、视频和续拍共用账号池。你可以继续输入补充消息，并在「任务动态」查看交接前后的账号、别名和完整 ID。
-
-- 新账号会收到当前请求、随请求提交的对话上下文、引用素材和已确认的补充消息。请只在同一信任范围的账号间共享任务。未提交的消息继续排队，送达不明的消息会保留核对提示。
-- 交接会重新提交任务所需内容。Muse 账号私有记忆、远端工作区和云端渲染进度不随账号迁移。视频续拍沿用原片与参考帧。
-- 视频沿用账号池的冷却规则。图片、上传和普通对话各自暂避 5 分钟，计时仅保存在本次后台进程。账号池耗尽、等待超时或没有确认送达时，请先查看提示与原对话。网络不确定不能作为额度耗尽的依据。
-- 主聊天把文字和原件交给 Muse。排队或等待回复时只显示等待提示，主回复结束后在原页面继续检查补发消息。接收条件见[主聊天说明](docs/GUIDE.md#主聊天)。外部 API 仍沿用调用方指定的时限。
-
-[开发计划](docs/跨账号接续开发计划.md) · [验收矩阵](docs/跨账号接续验收矩阵.md)
-
-## 接入已有工具
-
-| HTTP 接口 | 用途 |
-| --- | --- |
-| POST /v1/videos | 创建视频任务，返回任务编号 |
-| GET /v1/videos/{id} | 查询状态和成片地址 |
-| POST /v1/images/tasks | 创建异步图片任务 |
-| POST /v1/chat/completions | 多模态对话 |
-
-**重启后台服务。** 打开「系统设置 → 后台服务」，点击「一键重启」。工作台会检查正在处理的请求、排队任务和账号占用，空闲时自动重启并重新连接，保留当前页面和草稿。若显示「等待连接」，点击「重新连接」只会核对服务状态。此功能要求通过启动器打开工作台。升级前已经运行的旧后台需要先正常退出，再从快捷方式重新启动一次。
-
-在「系统设置」复制本机接口地址和密钥。「接入文档」会读取当前服务提供的接口清单。[查看可运行的 Python 示例](docs/API.md)。
-
-## 本机数据与维护
-
-- 工作台默认只监听本机回环地址。素材和提示词在提交时会发送给 Muse，请确认拥有使用权限。
-- 请只使用本人拥有或获授权的账号。不要公开本机运行目录、登录会话、密钥、代理配置或原始日志。
-- 本仓库维护工作台、启动程序和视频送达检测。生成服务与浏览器扩展在首次部署时单独获取，版本和校验值见 [setup_studio.py](setup_studio.py)。外部组件保留各自的许可证。
-- [更新与备份](docs/GUIDE.md#更新与备份) · [安全说明](SECURITY.md) · [版本记录](CHANGELOG.md) · [MIT 许可证](LICENSE)
-
-## 开发与验收
-
-> **开发者必读、必遵守**　[原生一致性最高指导方针](MUSE_NATIVE_CONSISTENCY.md) · [项目执行入口](AGENTS.md)
->
-> **一致性原则：始终保持本软件与官方原生Muse两者在功能实现上的一致性、数据内容的一致性、交互方式的一致性、界面控件的一致性和版面样式的一致性。**
->
-> 每一次（包括本次）执行开发任务或优化任务时都要始终贯彻这一原则。
->
-> [开发计划](docs/NATIVE_PLAN.md) · [验收标准](docs/NATIVE_ACCEPTANCE.md) · [2.5.0 核验报告](docs/NATIVE_RESULTS.md) · [全记录复核](docs/NATIVE_REVIEW.md)
->
-> [附件送达](docs/ATTACHMENT_RECEIPT.md) · [会话核对](docs/THREAD_SEND_VERIFICATION.md) · [压力回归](docs/FULL_STRESS_ACCEPTANCE.md)
+[安全说明](SECURITY.md) · [MIT 许可证](LICENSE)<br><sub>[Security](SECURITY.md) · [MIT License](LICENSE)</sub>

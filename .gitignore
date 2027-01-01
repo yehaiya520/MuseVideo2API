@@ -34,3 +34,13 @@ dist/
 build/
 mv-backup-*/
 mv-restart
+
+# Publish only the documentation shipped with the application.
+*.[mM][dD]
+*.markdown
+*.mdx
+!/README.md
+!/CHANGELOG.md
+!/SECURITY.md
+!/docs/GUIDE.md
+!/docs/API.md

@@ -123,24 +123,13 @@ def snapshots(browser, base):
         page.close()
 
 
-def check_consistency_guidance():
-    # The five dimensions are the project contract for both deployments.
-    policy = ROOT/"MUSE_NATIVE_CONSISTENCY.md"
-    principle = ("一致性原则：始终保持本软件与官方原生Muse两者在功能实现上的一致性、数据内容的一致性、"
-                 "交互方式的一致性、界面控件的一致性和版面样式的一致性。")
-    assert principle in policy.read_text("utf8")
-    for name in ("AGENTS.md", "README.md", "docs/NATIVE_PLAN.md",
-                 "docs/NATIVE_ACCEPTANCE.md", "docs/NATIVE_REVIEW.md"):
-        path = ROOT/name
-        contents = path.read_text("utf8")
-        link = Path(os.path.relpath(policy, path.parent)).as_posix()
-        assert f"]({link})" in contents and principle in contents and "必读" in contents, name
-
-
 def check_source_tree():
     if not (ROOT/".git").exists():
         return
     tracked = subprocess.check_output(["git", "ls-files", "-z"],cwd=ROOT).decode("utf8")
+    docs = {"README.md", "CHANGELOG.md", "SECURITY.md", "docs/GUIDE.md", "docs/API.md"}
+    published = {n for n in tracked.split("\0") if n.lower().endswith((".md", ".markdown", ".mdx"))}
+    assert published == docs, f"Check the public documentation list: {published ^ docs}"
     allowed = {".py",".js",".css",".html",".svg",".ico",".png",".md",".cmd"}
     exceptions = {"LICENSE",".gitattributes",".gitignore","requirements.txt"}
     for name in tracked.split("\0"):
@@ -152,7 +141,6 @@ def check_source_tree():
 
 
 def run(engine):
-    check_consistency_guidance()
     check_source_tree()
     files = runtime_files()
     with tempfile.TemporaryDirectory() as temp, sync_playwright() as pw:
