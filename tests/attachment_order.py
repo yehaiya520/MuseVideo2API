@@ -19,6 +19,9 @@ def run(root, clip, live=False):
                 if live:return r.continue_()
                 return r.fulfill(path=str(f))
         if path.endswith('/capabilities'):return r.fulfill(json=dict(original_files=True))
+        if path=='/studio-chat/main':
+            assert r.request.post_data_json==dict(account='demo',cursor=None,manual=False)
+            return r.fulfill(status=409,json={})
         if r.request.method=='POST':posts.append((path,r.request.post_data_json))
         r.fulfill(json=dict(tasks=[], accounts=[], config={}, paths={}, media=[], ok=True))
 

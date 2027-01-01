@@ -519,7 +519,22 @@ def install_media_leases(api):
                             a.get('enabled', True) and a.get('cookies') and a['id'] not in blocked
                             for a in api.store.accounts):
                         raise api.MuseQuotaExhaustedError(route.reason or '图片额度暂时不可用，请稍后再试。')
-                acc = acquire(*args, **kw)
+                # Temporary selection affects only the first automatic lease.
+                # Never pin retries or override an explicit API account.
+                manual = getattr(route, 'manual', None)
+                selected = manual.account if manual and not route.seen and not manual.moved and not manual.closed.is_set() else ''
+                target = next((a for a in api.store.accounts if selected and a['id']==selected
+                               and a.get('enabled',True) and a.get('cookies') and selected not in blocked
+                               and not (route.kind=='video' and api.store.is_video_cooling(a))),None)
+                if target:
+                    acc = acquire(*args, **dict(kw,account_id=selected))
+                    if kw.get('record_use',True):
+                        try:acc=record_lease_use(api,acc)
+                        except BaseException:
+                            api.ACCOUNT_POOL.release(acc['id'])
+                            raise
+                else:
+                    acc = acquire(*args, **kw)
                 if route.kind != 'image':
                     return acc
                 try:
@@ -771,6 +786,8 @@ def install(api):
             nonlocal count
             count+=1
             route.seen.add(aid)
+            if route.manual and route.manual.account!=aid:
+                route.manual.moved=aid
             if callback:
                 callback(aid,count)
         args['on_account']=assigned
@@ -800,6 +817,7 @@ def install(api):
     def bounded(*a,**kw):
         args=signature.bind(*a,**kw).arguments
         route=SimpleNamespace(kind=args['kind'],pinned=bool(args.get('account_id')),exhausted=set(),seen=set(),reason='',wait=0.)
+        route.manual=None if route.pinned else getattr(api,'_mv_manual',None)
         route_token=media_route.set(route)
         context_token=task_context.set(None)
         token=failures.set(0)

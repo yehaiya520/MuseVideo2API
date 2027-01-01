@@ -268,6 +268,41 @@ function expiryBadge(a){
 
 /* ================= 账号池 ================= */
 let accounts = [];
+let receiving='',connectionText='',manualOwner=false,targetOwner='';
+window.mvPoolConnection=(id,state,manual)=>{
+  if(receiving===id&&connectionText===state&&manualOwner===manual)return;
+  receiving=id;connectionText=state;manualOwner=manual;
+  drawConnection()
+};
+function drawConnection(){
+  const id=targetOwner||receiving,entry=accounts.find(a=>a.id===id);
+  const state=targetOwner?'正在切换':connectionText||'等待连接';
+  const active=!!id&&state==='已连接';
+  const label=entry?'账号 '+String(entry.position).padStart(2,'0')+' · '+(mvOwners.alias(entry)||'未设置别名'):id||'尚未连接';
+  $('poolCaption').textContent=targetOwner?'正在连接目标账号':manualOwner?'当前连接账号 · 临时指定':'当前连接账号';
+  $('poolOwner').textContent=label;$('poolOwner').title=label;
+  $('poolCode').hidden=!entry;$('poolCode').textContent=id;
+  $('poolSignal').textContent=state;
+  $('poolConnection').classList.toggle('is-live',active);
+  $('poolConnection').title=targetOwner?'核验成功后切换账号':manualOwner?'额度用尽后自动换号':'接收当前账号的 Muse 消息';
+  for(const b of $('poolBody').querySelectorAll('[data-switch]')){
+    const self=b.dataset.switch===receiving;
+    const current=self&&connectionText==='已连接';
+    b.closest('tr').classList.toggle('mv-current',current);
+    b.disabled=!!targetOwner||current||b.dataset.off==='1';
+    b.textContent=targetOwner===b.dataset.switch?'切换中…':current?'当前连接':self?'重新连接':'切换账号';
+    b.title=b.dataset.off==='1'?'请先启用账号':current?'正在接收 Muse 消息':'临时使用此账号，额度用尽后自动换号'
+  }
+}
+$('poolBody').addEventListener('click',async e=>{
+  const b=e.target.closest('[data-switch]');
+  if(!b||b.disabled||targetOwner)return;
+  targetOwner=b.dataset.switch;drawConnection();
+  try{await window.mvSwitchAccount(targetOwner);toast('已切换至 '+mvOwners.text(targetOwner))}
+  catch(err){toast(err.message||'切换失败，请检查账号。')}
+  finally{targetOwner='';drawConnection()}
+});
+
 
 function proxyStatus(account){
   if (!account.proxy) return '';
@@ -291,7 +326,8 @@ async function loadPool(){
     const d = await api('/admin/accounts');
     if(request!==accountViewRequest)return;
     accounts = (d.accounts || []).map((a,i)=>({...a,position:i+1})).filter(a=>/^[a-zA-Z0-9_-]+$/.test(a.id));
-    $('mvOnline').textContent='已连接 · '+accounts.filter(a=>a.enabled!==false).length+' 个启用账号';
+    drawConnection();
+    $('mvOnline').textContent='账号池 · '+accounts.filter(a=>a.enabled!==false).length+' 个启用账号';
     const st = d.stats || {};
     $('sTotal').textContent = st.total ?? accounts.length;
     $('sOk').textContent    = st.healthy ?? 0;
@@ -342,7 +378,7 @@ async function loadPool(){
       return `<tr>
         <td class="mono mv-position">${a.position}</td>
         <td><b class="mv-pool-alias">${esc(mvOwners.alias(a)||'未设置别名')}</b><div class="mono ellip proxy-summary" title="${esc(a.proxy?.server || '默认网络')}">${esc(a.proxy?.server || '默认网络')}</div>${proxyStatus(a)}</td>
-        <td class="mono">${esc(a.id)}</td>
+        <td class="mono">${esc(a.id)}<button type="button" class="mv-switch" data-switch="${a.id}" data-off="${a.enabled?'0':'1'}">切换账号</button></td>
         <td>${badge}${cool}${miss}</td>
         <td>${expiryBadge(a)}</td>
         <td>${quotaBadge(a)}</td>
@@ -368,6 +404,7 @@ async function loadPool(){
         </div></td>
       </tr>`;
     }).join('');
+    drawConnection();
   }catch(e){
     $('poolBody').innerHTML = authOK === false
       ? '<tr><td colspan="11" class="empty">🔑 请重新打开 MuseVideo2API</td></tr>'
@@ -1143,7 +1180,7 @@ function goTab(name){
  document.querySelectorAll('#operations .tab').forEach(t=>{t.hidden=t!==target;t.classList.toggle('active',t===target)});
  if(studio){window.mvRecent();window.mvStatus()}else{$('mvView').querySelector('video')?.pause();loadStatus()}
  if(name==='cookie'){lastAccounts=null;watchAccounts()}
- if(name==='pool')loadPool()
+ if(name==='pool'){loadPool();window.mvStartReceiver?.()}
  if(name==='tasks')loadTasks()
  if(name==='media')loadMedia()
  if(name==='cookie'||name==='settings'){keyShown=false;renderKey();loadApikey()}

@@ -1584,6 +1584,7 @@
  window.addEventListener('mv-pool-changed',()=>refreshOwners(true));
  window.addEventListener('mv-owners-updated',()=>{
    if(scope)scope=ownerId(scope);
+   showOwner(liveOwner,ownerState);
    const origin=root.querySelector('.mc-space-owner');
    if(origin)origin.textContent='生成'+ownerText(origin.dataset.id);
    redraw()
@@ -1591,6 +1592,132 @@
  window.addEventListener('focus',()=>{if(detail.open)refreshOwners(true)});
  // The subscription is scoped to one account and one browser tab. Keep
  // capability tokens out of the saved conversation and exported history.
+ const accountLine=node('div','mc-account');
+ accountLine.hidden=true;
+ accountLine.setAttribute('role','status');
+ let liveOwner='',ownerState='',connecting=null;
+ function showOwner(account,state){
+   const full=account?ownerText(account):'';
+   if(liveOwner===account&&ownerState===state&&accountLine.title===full)return;
+   liveOwner=account;ownerState=state;
+   if(full!==accountLine.title){
+     accountLine.title=full;
+     accountLine.hidden=!full;
+     accountLine.replaceChildren();
+     if(full){
+       const parts=full.split(' · ');
+       const name=parts.length>2?parts.slice(1,-1).join(' · '):account;
+       accountLine.append(node('span','',parts[0]),node('b','',name));
+       if(name!==account)accountLine.append(node('code','',account.slice(-6)))
+     }
+   }
+   window.mvPoolConnection?.(account,state,temporary===account&&!!account);
+   if(!busy)idle()
+ }
+ // A saved turn is only a candidate. The server must first re-open and
+ // verify its account, route, and last native send on the owning page.
+ let primary='',mainTurn=null,mainOpening=false,mainRetry=0,switching='',epoch=0;
+ let chosen=sessionStorage.getItem('mv.chat.account')||'';
+ const manualName='mv.chat.temporary';
+ let temporary=sessionStorage.getItem(manualName)||'';
+ function selectOwner(account,manual){
+   if(account!==chosen){
+     epoch++;
+     for(const [key,w] of inboxes)if(w.account!==account)stopInbox(key,true);
+     mainTurn=null;primary='';mainRetry=0
+   }
+   chosen=account;temporary=manual?account:'';
+   sessionStorage.setItem('mv.chat.account',chosen);
+   sessionStorage.setItem(manualName,temporary);
+ }
+ function currentTurn(){
+   return activeTurn||rows.findLast(r=>!r.inbound&&(!chosen||r.account===chosen))||mainTurn
+ }
+ function boundTurns(){
+   const account=chosen||currentTurn()?.account;
+   const seen=new Set(),turns=[];
+   if(!account)return turns;
+   const since=memory().since||0;
+   for(let i=rows.length-1;i>=0;i--){
+     const r=rows[i];
+     if(r.time<=since)break;
+     if(r.inbound||r.account!==account||r.kind!=='chat'||r.thread?.account!==account||!r.thread.id||seen.has(r.thread.id))continue;
+     seen.add(r.thread.id);
+     if(/^[a-f0-9]{64}$/.test(r.thread.proof||'')&&r.deliveryId&&!r.error&&(r.instruction??r.prompt))turns.push(r)
+   }
+   return turns
+ }
+ const nextAttempt=new WeakMap();
+ function health(){
+   const r=currentTurn(),account=chosen||r?.account;
+   if(!account)return;
+   const recent=t=>Date.now()-(inboxes.get(t?.time)?.heartbeat||0)<12500;
+   const ok=recent(mainTurn)&&boundTurns().every(recent);
+   showOwner(account,!navigator.onLine?'网络已断开':ok?'已连接':primary||'正在连接')
+ }
+ async function mainConnection(account,manual=false){
+   if(!account||!navigator.onLine||!loaded)return;
+   const version=epoch;
+   const cached=mainTurn?.account===account?mainTurn:rows.findLast(t=>t.inbound&&t.account===account&&t.time>(memory().since||0));
+   const cursor=cached?.cursor??sessionStorage.getItem('mv.main.'+account);
+   const data=await api('/studio-chat/main',{method:'POST',body:JSON.stringify({
+     account,cursor,manual:manual||account===temporary
+   }),signal:AbortSignal.timeout(45000)});
+   if(version!==epoch||!loaded||(!manual&&switching&&switching!==account)||(manual&&busy))throw Error('账号状态已发生变化，请重试。');
+   if(data.account!==account||typeof data.cursor!=='string'||!/^[\w-]{24,64}$/.test(data.inbox||''))throw Error('未能核对目标账号。');
+   selectOwner(account,manual||account===temporary);
+   sessionStorage.setItem('mv.main.'+account,data.cursor);
+   mainTurn=cached?.cursor===data.cursor?cached:{inbound:true,cursor:data.cursor,account,time:nextTurnTime(),
+     attachments:[],kind:'chat',prompt:'',params:{},events:[],replyFormat:3};
+   listen(mainTurn,data.inbox);
+   health()
+ }
+ async function ensureMain(){
+   if(!loaded||busy||mainOpening||switching||(connecting&&!chosen)||Date.now()<mainRetry||!navigator.onLine||inboxes.has(mainTurn?.time))return;
+   const r=currentTurn(),account=chosen||r?.account;
+   if(!account||(!chosen&&!boundTurns().length))return;
+   mainOpening=true;
+   try{await mainConnection(account)}catch{
+     mainRetry=Date.now()+5000;primary='等待重连';health()
+   }finally{mainOpening=false}
+ }
+ window.mvSwitchAccount=async account=>{
+   if(switching||busy||!navigator.onLine)throw Error(busy?'当前消息正在发送，请稍后切换。':'暂时无法切换，请稍后重试。');
+   switching=account;
+   try{
+     await startReceiver();
+     if(!loaded||busy)throw Error('工作台正在恢复任务，请稍后重试。');
+     await mainConnection(account,true);
+     mvOwners.refresh(true);
+     reconnect()
+   }finally{switching=''}
+ };
+ async function reconnect(){
+   if(!loaded||busy||connecting||!navigator.onLine)return;
+   const r=boundTurns().find(t=>!inboxes.has(t.time)&&!(nextAttempt.get(t)>Date.now()));
+   if(!r)return;
+   const follow=(r.followups||[]).filter(f=>f.account===r.account&&['sent','posted'].includes(f.state));
+   const keys=[r.instruction??r.prompt,...follow.map(f=>f.text)].map(t=>Array.from((t||'').replace(/\s+/g,'')).slice(0,512).join(''));
+   if(keys.some(k=>!k)){nextAttempt.set(r,Date.now()+30000);return}
+   connecting=r;
+   showOwner(r.account,'正在连接');
+   try{
+     const data=await api('/studio-chat/connect',{method:'POST',body:JSON.stringify({
+       account:r.account,thread:r.thread.id,proof:r.thread.proof,delivery_id:r.deliveryId,
+       keys,posted:follow.map(f=>f.id)
+     }),signal:AbortSignal.timeout(45000)});
+     if(!boundTurns().includes(r)||busy||inboxes.has(r.time))return;
+     if(data.account!==r.account||data.thread!==r.thread.id||!data.inbox)throw Error();
+     listen(r,data.inbox)
+   }catch{
+     if(boundTurns().includes(r)&&!inboxes.has(r.time)){
+       nextAttempt.set(r,Date.now()+10000);primary='等待重连';showOwner(r.account,primary)
+     }
+   }finally{connecting=null;ensureMain()}
+ }
+ setInterval(()=>{reconnect();ensureMain();if(loaded&&!busy&&chosen)health()},1500);
+ window.addEventListener('online',()=>{mainRetry=0;for(const r of boundTurns())nextAttempt.delete(r);reconnect();ensureMain()});
+ window.addEventListener('offline',()=>showOwner(liveOwner,'网络已断开'));
  const inboxes=new Map(),subscriptions='mv.chat.inboxes';
  function rememberInboxes(){
    try{sessionStorage.setItem(subscriptions,JSON.stringify([...inboxes].map(([time,w])=>[time,w.token,w.revision])))}catch{}
@@ -1627,7 +1754,8 @@
  function listen(r,token,revision=0){
    if(typeof token!=='string'||!/^[\w-]{24,64}$/.test(token)||!r.account)return;
    stopInbox(r.time);
-   const watch={token,revision};
+   const watch={token,revision,account:r.account,row:r};
+   if(currentTurn()===r)showOwner(r.account,'正在核对连接');
    inboxes.set(r.time,watch);rememberInboxes();
    async function receive(){
      if(inboxes.get(r.time)!==watch)return;
@@ -1636,7 +1764,9 @@
        if(inboxes.get(r.time)!==watch)return;
        // Never consume a revision before the stream has committed this turn.
        if(activeTurn===r||!loaded){continuePolling();return}
-       if(data.closed||data.account!==r.account||!rows.includes(r)){
+       if(data.closed||data.account!==r.account||watch.account!==r.account||
+          data.thread&&r.thread?.id&&data.thread!==r.thread.id||(!rows.includes(r)&&r!==mainTurn)){
+         if(r===currentTurn()||r===mainTurn){primary='等待重连';showOwner(r.account,primary)}
          stopInbox(r.time);
          if(rows.includes(r)&&r.thread&&(pendingVideo(r)||/^(进行中|In progress)$/i.test(r.nativeState))){
            r.streamLost=true;
@@ -1651,12 +1781,31 @@
          }
          return
        }
+       watch.errors=0;
+       if((chosen||currentTurn()?.account)&&watch.account!==(chosen||currentTurn().account)){
+         stopInbox(r.time,true);return
+       }
+       if(r===mainTurn&&data.moved&&data.moved!==chosen&&!busy&&!switching){
+         selectOwner(data.moved,false);showOwner(chosen,'正在连接');reconnect();ensureMain();return
+       }
+       watch.heartbeat=data.online?Date.now():0;
+       if(r===currentTurn()||r===mainTurn){primary=data.online?'正在连接':'正在核对连接';health()}
        if(data.revision>watch.revision){
          const change=data.changes;
+         if(r===mainTurn&&!rows.includes(r)){
+           if(!change.bubbles?.length&&!change.widgets?.length&&!change.videos?.length&&!change.assets?.length){
+             watch.revision=data.revision;continuePolling();return
+           }
+           if(rows.at(-1)?.time>=r.time){
+             inboxes.delete(r.time);r.time=nextTurnTime();inboxes.set(r.time,watch)
+           }
+           rows.push(r);q('.mc-empty')?.remove()
+         }
          if(r.thread?.id&&change.thread&&r.thread.id!==change.thread){
            stopInbox(r.time);
            return
          }
+         if(change.proof&&r.thread?.proof&&change.proof!==r.thread.proof){stopInbox(r.time);showOwner('','会话已变更');return}
          if(change.thread)bindThread(r,data.account,change.thread,change.proof);
          const rejoined=interrupted(r)&&!!(change.bubbles?.length||change.videos?.length||change.task);
          if(rejoined)clearInterruption(r);
@@ -1670,6 +1819,10 @@
          if(change.widgets){
            const received=readWidgets(change.widgets);
            for(const item of received){
+             if(item.kind==='markdown'&&item.text==null){
+               const cached=r.widgets?.find(old=>old.kind==='markdown'&&sameFile(old.origin,item.origin));
+               if(cached?.text!=null){item.text=cached.text;item.preview=cached.preview}
+             }
              const prior=r.widgets?.find(old=>old.kind==='choices'&&item.kind==='choices'&&JSON.stringify(old.options)===JSON.stringify(item.options));
              if(prior?.chosen!=null)item.chosen=prior.chosen
            }
@@ -1685,7 +1838,9 @@
          }
          if('image_pending' in change)r.imagePending=change.image_pending;
          if(change.assets){
+           const primary=r.output&&r.nativeAssets?.findIndex(a=>a.url===r.output.url);
            r.nativeAssets=taskAssets(change.assets);
+           if(primary>=0&&r.nativeAssets[primary]?.kind===r.output?.kind)r.output=r.nativeAssets[primary];
            if(!r.output)r.output=r.nativeAssets.find(a=>a.kind==='image'&&!a.poster)
          }
          for(const file of change.videos||(change.video?[change.video]:[]))receivedVideo(r,file);
@@ -1693,7 +1848,7 @@
            delete r.stopped;delete r.error;delete r.localNotice
          }
          if(hasReply(r)){
-           delete r.inboxStatus;r.receivedAt=Date.now()
+           delete r.inboxStatus;r.receivedAt??=Date.now()
          }
          if(unconfirmed&&hasReply(r)){
            delete r.receipt;delete r.error;drawReceipt(r)
@@ -1703,6 +1858,7 @@
          const follow=pinned;
          if(r.followups?.length)drawFollowups(r);
          if(row)replaceReply(row,r);
+         else if(r.inbound)list.append(render(r));
          else if(unconfirmed)document.getElementById('turn-'+r.time+'-1')?.after(render(r));
          if(follow)bottom();
          if(rows.at(-1)!==r){
@@ -1711,13 +1867,19 @@
          }
          redraw();await save(r);rememberInboxes()
        }
-     }catch{/* Reconnect to this subscription only. Never replay an outbound message. */}
+     }catch{
+       if(inboxes.get(r.time)===watch){
+         watch.heartbeat=0;
+         if(currentTurn()===r||r===mainTurn){primary='等待重连';showOwner(r.account,primary)}
+         if((watch.errors=(watch.errors||0)+1)>=3){stopInbox(r.time);return}
+       }
+     }
      continuePolling()
    }
    function continuePolling(){
-     if(inboxes.get(r.time)===watch)watch.timer=setTimeout(receive,document.hidden?5000:1600)
+     if(inboxes.get(r.time)===watch)watch.timer=setTimeout(receive,document.hidden?1200:650)
    }
-   watch.timer=setTimeout(receive,800)
+   watch.timer=setTimeout(receive,80)
  }
  function applyAcks(r,info){
    let followChanged=false;
@@ -1805,6 +1967,10 @@
    }
    if(info.account){
      const account=ownerId(info.account,r.account);
+     if(currentTurn()===r){
+       selectOwner(account,temporary===account);
+       if(liveOwner!==account||!inboxes.has(r.time))showOwner(account,'正在连接')
+     }
      if(r.nativeAccount&&!sameOwner(account,r.nativeAccount)){
        // Freeze already received steps with the account that actually produced them.
        const past=(r.ownerHistory||=[]);
@@ -1841,7 +2007,7 @@
    if(info.stopped)r.stopped=true;
    if(info.assignment||info.thread||info.stopped||info.not_sent)save(r);
    if(info.inbox)listen(r,info.inbox);
-   if(info.waiting&&r===activeTurn&&!waitNotice.parentNode)badge.append(waitNotice);
+   if(info.waiting&&r===activeTurn&&!waitNotice.parentNode)statusLine.after(waitNotice);
    const structure=Array.isArray(info.layout?.styles)||Array.isArray(info.bubbles)&&info.bubbles.length;
    if(structure&&(!info.bubbles||info.bubbles.length||!r.bubbles?.length)){
      if(Array.isArray(info.layout?.styles))r.layout=info.layout;
@@ -1894,9 +2060,10 @@
  function idle(){
    delete root.dataset.mascot;mascot.ariaLabel='打开 Muse 任务动态';
    working.hidden=true;working.textContent='';working.title='';
-   statusLine.textContent=connected?'已连接':'本机记录';statusLine.classList.toggle('online',connected);
-   statusLine.title=connected?'已连接本机服务':'未连接本机服务，仅显示本机记录';
-   if(connected)statusLine.prepend(glyph('bolt'))
+   const online=ownerState==='已连接'&&!!liveOwner&&navigator.onLine;
+   statusLine.textContent=ownerState||(connected?'等待账号连接':'本机记录');statusLine.classList.toggle('online',online);
+   statusLine.title=online?'正在接收此账号的 Muse 消息':statusLine.textContent;
+   if(online)statusLine.prepend(glyph('bolt'))
  }
  const motion=matchMedia('(prefers-reduced-motion: no-preference)');
  side.hidden=true;side.id='mcInspector';side.ariaLabel='Muse 任务与空间';
@@ -1953,7 +2120,7 @@
  },'close');closeSide.className='mc-side-close';
  const profile=button('编辑对话记忆',editMemory,'pencil');
  const portraitFrame=q('.mc-disc').cloneNode(true);portraitFrame.classList.add('mc-portrait');
- badge.append(portraitFrame,profile,node('strong','','Muse'),statusLine);
+ badge.append(portraitFrame,profile,node('strong','','Muse'),statusLine,accountLine);
  const taskButton=button('任务动态',()=>openTasks());
  taskButton.setAttribute('aria-controls',side.id);mascot.ariaExpanded='false';
  function inspectTurn(r){
@@ -2994,9 +3161,9 @@
    }
    return bubble
  }
- function nativeOrder(body,{order,inline},groups,lazy){
-   const used=new Set(),counts=new Map();
-   for(const entry of order){
+ function nativeOrder(body,{order,inline,layout},groups,lazy){
+   const used=new Set(),counts=new Map(),times=new Map(layout?.stamps||[]);
+   for(const [pos,entry] of order.entries()){
      if(!Array.isArray(entry))continue;
      const [kind,index]=entry,items=groups.get(kind);
      if(kind==='follow'&&inline.has(index)){
@@ -3010,6 +3177,7 @@
      if(!Number.isInteger(n)||!items[n])continue;
      const block=items[n];
      if(!used.has(block)){
+       if(times.has(pos))body.append(node('time','mc-stamp mc-arrival',times.get(pos)));
        body.append(...block.nodes);used.add(block)
      }else if(block.asset&&['video','image'].includes(kind)){
        // A second real card may reference the same file. Reuse the download.
@@ -3915,6 +4083,13 @@
        delete body.previous_send
      }
    }
+   if(temporary&&!answering){
+     body.temporary_account=temporary;
+     if(body.previous_account!==temporary){
+       body.previous_account=temporary;
+       delete body.previous_thread;delete body.previous_send;delete body.previous_proof
+     }
+   }
    const res=await request('/studio-chat/turn',{method:'POST',signal,body:JSON.stringify(body)});
    if(!res.ok){
      const info=await res.json().catch(()=>({}));
@@ -4467,6 +4642,8 @@
    catch{warn('清空失败，请稍后重试。');return}
    finally{loaded=true;update()}
    for(const key of inboxes.keys())stopInbox(key,true);
+   selectOwner('',false);mainTurn=null;
+   showOwner("","");
    for(const u of urls.values())URL.revokeObjectURL(u);
    readyLink.hidden=true;readyLink.replaceChildren();
    clearRecording();localStorage.removeItem(prefsKey);showMemory();
@@ -4633,7 +4810,7 @@
          }
          continue
        }
-       if(data.inbox&&inboxes.get(r.time)?.token!==data.inbox){
+       if(data.inbox&&r.account===(chosen||currentTurn()?.account)&&inboxes.get(r.time)?.token!==data.inbox){
          listen(r,data.inbox);
          found=true
        }
@@ -4717,7 +4894,7 @@
      for(const item of JSON.parse(sessionStorage.getItem(subscriptions)||'[]')){
        if(!Array.isArray(item))continue;
        const [time,token,revision]=item,r=rows.find(item=>item.time===time);
-       if(r)listen(r,token,revision)
+       if(r&&!r.inbound&&r.account===(chosen||rows.at(-1)?.account))listen(r,token,revision)
      }
    }catch{}
    for(const [i,r] of rows.entries()){
@@ -4743,19 +4920,25 @@
          delete r.partial;
          if(partial!=null)transaction(s=>s.put(r)).then(()=>sessionStorage.removeItem(key)).catch(()=>{})
        }
-       history.append(render(r,true,lazy));
+       if(!r.inbound)history.append(render(r,true,lazy));
        if(!deliveryEnded(r))history.append(render(r,false,lazy))
      }
    }
    if(!rows.length)empty();else list.replaceChildren(history);
    loaded=true;remember();update();bottom();
+   reconnect();ensureMain();
    recoverDeliveries();
    const preference=localStorage.getItem('mv.side');
    if(!root.hidden&&side.hidden&&(preference==='open'||(!preference&&innerWidth>=1320)))openTasks(false);
    for(const pair of waiting)await run(...pair)
  }
  window.mvChatBusy=()=>busy||joining||!!voice;
- let started=false;
+ let started=null;
+ function startReceiver(){
+   if(!started){update();started=init()}
+   return started
+ }
+ window.mvStartReceiver=startReceiver;
  window.mvConversation=active=>{
    sessionStorage.setItem('mv.chat.visible',active?'1':'0');
    if(!active){
@@ -4763,9 +4946,11 @@
      stopPolling();detail.close();closePreview();
      root.querySelectorAll('audio,video').forEach(v=>v.pause());voice?.leave();return
    }
-   if(!started){started=true;update();init()}
+   if(!started)startReceiver();
+   else if(loaded&&side.hidden&&(localStorage.getItem('mv.side')==='open'||(!localStorage.getItem('mv.side')&&innerWidth>=1320)))openTasks(false);
    else if(!side.hidden){redraw();if(!sideTimer&&!sideRequest)pollSide()}
    requestAnimationFrame(()=>{update();if(pinned)bottom()})
  };
  if(sessionStorage.getItem('mv.chat.visible')==='1'&&performance.getEntriesByType('navigation')[0]?.type==='reload')goTab('chat');
+ else if(chosen)startReceiver();
 })();

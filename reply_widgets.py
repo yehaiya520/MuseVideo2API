@@ -15,6 +15,14 @@ USER_SELECTORS = r"""
  const outside='aside,nav,form,dialog,[role=dialog],[hidden],[aria-hidden=true],[class*="group/status-avatar"],[data-testid^=hatch-status-panel],[data-testid^=hatch-side-chats]';
 """
 TURN_USERS = r"""(keys=>{
+ // Main chat has no thread ID or local send. Only take nodes following
+ // the native message present when this account first connected.
+ if(keys.length===1&&typeof keys[0]?.after==='string'){
+   if(location.origin!=='https://muse.ai'||location.pathname!=='/')return null;
+   const anchor=keys[0].after?[...document.querySelectorAll('[data-message-id]')]
+     .find(el=>el.dataset.messageId===keys[0].after):document.head;
+   return anchor?[anchor]:null
+ }
  __SELECTORS__
  const groups=__GROUPS__;
  const mounted=[...new Set([...document.querySelectorAll(user),...groups])].filter(e=>!e.closest(outside)&&e.getClientRects().length);
@@ -106,7 +114,7 @@ async function waitFor(fn){
 const byId=id=>document.querySelector('[data-testid="hatch-file-editor-'+id+'"]');
 if(target.dataset.testid?.endsWith('presentation-file')){
   const card=target.querySelector('[data-testid^="hatch-chat-file-card-"]');
-  const {cardId,name,title}=FILEMETA;
+  const {cardId,name,title,readSource}=FILEMETA;
   if(!card||card.dataset.testid!==cardId||byId('file-name'))return;
   const names=[name,name.replace(/\.[^.]+$/,'')];
   if(title)names.push(title);
@@ -123,6 +131,17 @@ if(target.dataset.testid?.endsWith('presentation-file')){
     more.dispatchEvent(new PointerEvent('pointerdown',{bubbles:true,pointerType:'mouse',button:0,buttons:1}));
     more.dispatchEvent(new PointerEvent('pointerup',{bubbles:true,pointerType:'mouse',button:0}));
     more.click();
+    // A passive reconnection can revisit the same file many times.
+    // Prefer the verified editor's read-only source over repeated downloads.
+    if(readSource){
+      const view=await waitFor(()=>byId('view-source')||byId('download'));
+      if(view===byId('view-source')&&view&&!view.disabled&&matches()){
+        view.click();
+        const field=await waitFor(()=>byId('textarea'));
+        if(location.pathname!==thread||!matches()||typeof field?.value!=='string')return 'not-ready';
+        return {source:field.value}
+      }
+    }
     const download=await waitFor(()=>!byId('download')?.disabled&&byId('download'));
     if(download&&matches()){download.click();await sleep(400);return 'download'}
     return 'not-ready'
@@ -268,7 +287,9 @@ def fetch_item(engine, item, limit, stopped, keys=None):
     title=item.get('title','') if item['kind']=='markdown' else ''
     if len(title)>200 or title in ('.','..') or re.search(r'[\\/:*?"<>|\x00-\x1f]',title):
         title=''
-    meta=dict(name=item.get('name',''),cardId=item.get('cardId'),title=title)
+    passive=keys and isinstance(keys[0],dict) and ('after' in keys[0] or 'caption' in keys[0])
+    meta=dict(name=item.get('name',''),cardId=item.get('cardId'),title=title,
+              readSource=bool(passive and item['kind']=='markdown'))
     script = scope(script.replace('FILEMETA',json.dumps(meta)),keys)
     if item['kind']=='audio':
         data = engine.page.js(script, await_promise=True, timeout=12)
@@ -290,6 +311,9 @@ def fetch_item(engine, item, limit, stopped, keys=None):
         # Retry opening only when the editor never offered a download.
         # Never replay a click after an ambiguous download or an exception.
         state=engine.page.js(script,await_promise=True,timeout=16)
+    if meta['readSource'] and isinstance(state,dict) and isinstance(state.get('source'),str):
+        if len(state['source'].encode())>min(limit,1024*1024):raise ValueError('invalid document')
+        return dict(kind='markdown',name=name,text=state['source'])
     if state!='download':
         raise ValueError('editor unavailable')
     for _ in range(60):

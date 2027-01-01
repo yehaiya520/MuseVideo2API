@@ -54,7 +54,8 @@ def run(root, capture=None):
         }""", turns)
         p.reload()
         p.click('[data-t=chat]')
-        p.wait_for_selector('.mc-wire.online')
+        p.wait_for_function("document.querySelector('.mc-wire')?.textContent==='等待账号连接'")
+        assert not p.locator('.mc-wire.online').count()
         days = p.locator('.mc-day')
         assert days.all_text_contents() == ['今天','Dec 25','Dec 24','Dec 23']
         assert p.locator('.mc-task time').all_text_contents()[:4] == ['14:15','14:10','13:34','8:50']
@@ -73,7 +74,8 @@ def run(root, capture=None):
             p.locator('.mc-side').screenshot(path=str(capture/'task-folded.png'))
         p.reload()
         p.click('[data-t=chat]')
-        p.wait_for_selector('.mc-wire.online')
+        p.wait_for_function("document.querySelector('.mc-wire')?.textContent==='等待账号连接'")
+        assert not p.locator('.mc-wire.online').count()
         assert p.locator('.mc-task:visible').count() == 3
         days.nth(1).press('Enter')
         assert p.locator('.mc-task:visible').count() == 4

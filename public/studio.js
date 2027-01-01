@@ -916,7 +916,7 @@ function toast(message){
  let statusRequest=0;
  async function status(){
    const id=++statusRequest;
-   try{let r=await api('/readyz',{signal:AbortSignal.timeout(8000),cache:'no-store'});if(id!==statusRequest)return;$('onboard').hidden=!!r.accounts;el('Online').textContent=r.accounts?'已连接 · '+r.accounts+' 个启用账号':'已连接 · 未添加账号';el('Online').classList.toggle('ok',!!r.accounts)}
+   try{let r=await api('/readyz',{signal:AbortSignal.timeout(8000),cache:'no-store'});if(id!==statusRequest)return;$('onboard').hidden=!!r.accounts;el('Online').textContent=r.accounts?'账号池 · '+r.accounts+' 个启用账号':'账号池 · 未添加账号';el('Online').classList.toggle('ok',!!r.accounts)}
    catch{if(id!==statusRequest)return;el('Online').textContent='未连接 · 点击检查账号';el('Online').classList.remove('ok')}
  }
  function defaults(){

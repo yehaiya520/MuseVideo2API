@@ -106,7 +106,13 @@
 </main><div id="operations" hidden><div class="opsState"><span id="pSvc"></span><span id="pAcc"></span><span id="pBr"></span></div>
 <section class="tab mc" id="tab-chat" hidden></section>  <!-- ==================== 账号池 ==================== -->
   <section class="tab" id="tab-pool">
-<div class="page-head"><h1>账号池</h1></div>
+<div class="page-head mv-pool-head"><h1>账号池</h1>
+ <div id="poolConnection" role="status">
+  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="8" r="3.5"/><path d="M5 20v-1a7 5 0 0114 0v1"/></svg>
+  <div class="mv-pool-who"><span id="poolCaption">当前连接账号</span><b id="poolOwner">尚未连接</b></div>
+  <code id="poolCode" hidden></code><span id="poolSignal">等待连接</span>
+ </div>
+</div>
 <div class="healthStrip">
  <div><span>全部账号</span><b id="sTotal">—</b></div>
  <div><span><i></i>可用</span><b id="sOk">—</b></div>

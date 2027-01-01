@@ -32,6 +32,7 @@ def run(root, capture=None):
             f = root/'public'/(path.split('/')[-1] or 'index.html')
             if f.is_file():
                 return r.fulfill(path=str(f))
+        if path=='/studio-chat/main':return r.fulfill(status=409,json={})
         if path=='/studio-chat/capabilities':
             return r.fulfill(json={'original_files':True}) if not state.get('old_server') else r.fulfill(status=404)
         if path=='/studio-chat/turn' and state.get('originals'):

@@ -169,6 +169,7 @@ class Upload(BaseModel):
 
 
 class NativeTurn(BaseModel):
+    temporary_account: str = Field(default="",max_length=256)
     previous_account: str = Field(default='',max_length=256)
     delivery_id: str = Field(default='',pattern=r'^(?:[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})?$')
     previous_thread: str = Field(default='',max_length=160,pattern=r'^[a-zA-Z0-9_-]*$')
@@ -848,6 +849,20 @@ REPLY_SNAPSHOT = (r"""((keys,moodsOnly=false)=>{
  nodes.sort((a,b)=>a.el===b.el?0:(a.el.compareDocumentPosition(b.el)&4)?-1:1);
  const order=nodes.map(n=>[n.kind,n.index]);
  const layout={styles,order,choices,controls,corners};
+ // Native time separators belong to message groups, including unsolicited
+ // updates that arrive long after the original assistant response.
+ const stamps=[],visited=new Set();
+ for(const [i,{el,kind}] of nodes.entries()){
+   const row=el.closest('[data-message-id][data-message-role=assistant]');
+   if(!row||visited.has(row)||kind==='follow')continue;
+   visited.add(row);
+   const prev=row.previousElementSibling;
+   if(!prev||prev.hasAttribute('data-message-id'))continue;
+   const label=prev.innerText?.trim();
+   if(visited.size>1&&label?.length<=48&&/\d{1,2}:\d{2}/.test(label)&&!prev.querySelector('button,a,img'))
+     stamps.push([i,label])
+ }
+ if(stamps.length)layout.stamps=stamps;
  if(linkCards.some(Boolean))layout.cards=linkCards;
  const signature=selector=>[...document.querySelectorAll(selector)].filter(owned).map(n=>n.currentSrc||n.src||
     [n.dataset.testid,n.innerText,n.disabled,n.ariaDisabled,n.querySelector('[data-testid^="hatch-chat-file-card-"]')?.dataset.testid]);
@@ -1010,6 +1025,11 @@ class Inbox:
             channel=SimpleNamespace(hashes=set(turn.channel.hashes)),monitor=turn.monitor)
         self.keys=[turn.key,*turn.posted]
         self.snapshot=snapshot
+        self.expected_proof=(snapshot or {}).get('proof')
+        self.restored=False
+        self.cursor=None
+        self.moved=''
+        self.verified_at=time.monotonic()
         self.delivery=None
         self.detached=False
         self.files=[]
@@ -1032,7 +1052,9 @@ class Inbox:
         if request.close:self.closed.set()
         with self.lock:
             self.active=time.monotonic()
-            return dict(account=self.account,revision=self.revision,closed=self.closed.is_set(),
+            return dict(account=self.account,thread=self.thread,online=not self.closed.is_set() and time.monotonic()-self.verified_at<12,
+                        **({'moved':self.moved} if self.moved else {}),
+                        revision=self.revision,closed=self.closed.is_set(),
                         changes={k:v for k,v in self.update.items() if self.changed_at[k]>request.revision})
 
     def checkpoint(self):
@@ -1059,7 +1081,9 @@ class Inbox:
     def sample(self):
         turn=self.turn
         snapshot=reply_snapshot(turn.engine.page,self.keys)
-        if snapshot is None or (self.thread and snapshot.get('thread')!=self.thread):return
+        if (snapshot is None or self.thread and snapshot.get('thread')!=self.thread or
+                self.expected_proof and snapshot.get('proof')!=self.expected_proof):return
+        self.verified_at=time.monotonic()
         previous=self.snapshot or {}
         change={}
         if self.pending:
@@ -1085,6 +1109,11 @@ class Inbox:
             change['bubbles']=snapshot['texts']
             if snapshot.get('proof'):
                 change.update(thread=self.thread,proof=snapshot['proof'])
+        # Make text, formatting and interactive choices available before
+        # waiting on a separate image viewer, file download or movie.
+        if change.get('bubbles') and (snapshot.get('images') or snapshot.get('widgets') or snapshot.get('videoKeys')):
+            self.publish(dict(change,layout=self.videos.layout(snapshot,self.posted_ids)))
+            change={}
         if snapshot.get('images') and snapshot['images']!=previous.get('images'):
             images=turn.monitor.media.from_reply(turn.engine,self.keys)
             media=turn.monitor.media
@@ -1120,17 +1149,20 @@ class Inbox:
             finally:
                 turn.monitor.finish(False)
         self.snapshot=snapshot
-        if change and self.delivery and (self.files or self.detached or (self.layout or {}).get("controls")
+        if change and self.delivery and not self.restored and (self.files or self.detached or (self.layout or {}).get("controls")
                                          or markdown_refs(snapshot,self.account,self.thread)):
             self.checkpoint()
-        if change:
+        self.publish(change)
+
+    def publish(self,change):
+        if change and not self.closed.is_set():
             with self.lock:
                 self.update={**self.update,**change}
                 self.revision+=1
                 self.changed_at.update(dict.fromkeys(change,self.revision))
 
     def listen(self,api):
-        interval=1.5
+        interval=.05
         while not self.closed.wait(interval):
             # This is a client liveness lease, not a generation deadline.
             # A connected workbench renews it even with no new messages.
@@ -1140,11 +1172,18 @@ class Inbox:
             acc=api.store.get_account(self.account)
             if not acc or not acc.get('enabled',True) or api.engine.current_acc_id!=self.account:break
             try:
-                self.sample()
-                interval=6 if idle else 1.5
+                if (self.restored or self.thread) and not api.engine.page.js(RECEIVER_READY,timeout=2):
+                    self.verified_at=min(self.verified_at,time.monotonic()-13)
+                    interval=2
+                else:
+                    before=self.verified_at
+                    self.sample()
+                    interval=6 if idle else (.65 if self.verified_at!=before else 1)
             except Exception:
                 # A temporary page read failure must not end a live subscription.
-                interval=min(15,interval*2)
+                interval=min(15,max(1,interval*2))
+            # Retry a lost page without treating an unusually long fetch as a failure.
+            if time.monotonic()-self.verified_at>35 and interval>=1:break
 
 
 def native_events(turn,prompt,stop):
@@ -1294,7 +1333,10 @@ def chat_scheduler(api, inboxes=None):
                     break
                 first=not tried
                 try:
-                    acc=api.ACCOUNT_POOL.acquire(account_id=pinned,preferred_id=account_id if first else None,
+                    manual=getattr(prompt,'temporary_account','')
+                    target=manual if first and manual and manual not in excluded and any(
+                        a['id']==manual and a.get('enabled',True) and a.get('cookies') for a in api.store.accounts) else None
+                    acc=api.ACCOUNT_POOL.acquire(account_id=pinned or target,preferred_id=account_id if first else None,
                         rotate=not first,force_rotate=not first,record_use=False,
                         extra_exclude=excluded,timeout=min(left,1))
                 except api.MuseGenerationError as exc:
@@ -1312,6 +1354,9 @@ def chat_scheduler(api, inboxes=None):
                     if aid in excluded or (pinned and aid!=pinned):
                         break
                     tried.add(aid)
+                    selected=getattr(api,'_mv_manual',None)
+                    if selected and selected.account==manual and aid!=manual:
+                        selected.moved=aid
                     relay.sent=relay.delivered=False
                     relay.inbox=None
                     if stop.is_set():
@@ -1370,7 +1415,7 @@ def chat_scheduler(api, inboxes=None):
                         with inbox_lock:
                             for other in inboxes.values():
                                 # A different thread can still deliver a late file.
-                                if other.account==aid and (not other.delivery or
+                                if other.account==aid and other.cursor is None and (not other.delivery or
                                         (other.thread and other.thread==listener.thread)):
                                     other.closed.set()
                             inboxes[listener.token]=listener
@@ -1416,7 +1461,7 @@ def chat_scheduler(api, inboxes=None):
             _chat_relay.reset(token)
             relay.cleanup()
 
-    inbox_lock=threading.Lock()
+    inbox_lock=getattr(api,'_mv_inbox_lock',None) or threading.Lock()
     def safe_chat_stream(cookies,prompt,expires,timeout,account_id,reference_images=None):
         # The Starlette iterator can move across threads. Keep browser operations
         # on one thread and release its lease when the reader disconnects.
@@ -1746,6 +1791,158 @@ def restore_thread(engine, original, stop):
         raise ThreadNotVerified('工作台未能核对原 Muse 会话，消息未发送。请检查原对话后重试。')
 
 
+RECEIVER_READY="""location.origin==='https://muse.ai' && navigator.onLine &&
+    !!document.querySelector('textarea') && document.readyState==='complete' &&
+    !document.querySelector('[data-hatch-shell-hydration-state]:not([data-hatch-shell-hydration-state="hydrated"])') &&
+    ![...document.querySelectorAll('[class*="status-avatar"]')].some(n=>/Connecting|正在连接|重连/i.test(n.innerText))"""
+
+
+class MainRequest(BaseModel):
+    account: str = Field(min_length=1,max_length=256)
+    cursor: str | None = Field(default=None,max_length=256)
+    manual: bool = False
+
+
+class ConnectRequest(LateReceipt):
+    thread: str = Field(pattern=r'^[a-zA-Z0-9_-]{1,160}$')
+    proof: str = Field(pattern=r'^[a-f0-9]{64}$')
+    keys: list[str] = Field(min_length=1,max_length=101)
+    posted: list[str] = Field(default_factory=list,max_length=100)
+
+
+def install_connections(api,inboxes):
+    """Restore only the workbench's bound conversation. No generation or rotation."""
+    from types import SimpleNamespace
+    lock=api._mv_inbox_lock=threading.Lock()
+    opening={}
+
+    def open_page(req,ready):
+        engine=api.engine
+        listener=None
+        try:
+            acc=api.ACCOUNT_POOL.acquire(account_id=req.account,record_use=False,timeout=3)
+            try:
+                if acc['id']!=req.account or not acc.get('enabled',True):return
+                api._bind_account_proxy(acc)
+                engine.start()
+                engine.ensure_page(acc['cookies'],acc.get('cookies_exp'),account_id=req.account)
+            finally:
+                api.ACCOUNT_POOL.release(acc['id'])
+            stop=threading.Event()
+            if engine.current_acc_id!=req.account:return
+            main=isinstance(req,MainRequest)
+            if main:
+                page=engine.page
+                page.send('Page.navigate',{'url':'https://muse.ai/'})
+                deadline=time.monotonic()+20
+                while time.monotonic()<deadline:
+                    try:
+                        if (page.js("location.pathname==='/'",timeout=2) and engine._wait_ws_ready(page,timeout=2)
+                                and page.js(RECEIVER_READY,timeout=2)):break
+                    except Exception:pass
+                    stop.wait(.25)
+                else:return
+                cursor=req.cursor
+                if cursor is None:
+                    # Wait for history to mount before taking the high-water mark.
+                    last=None
+                    while time.monotonic()<deadline:
+                        cursor=page.js("""[...document.querySelectorAll('[data-message-id]')].filter(
+                            e=>!e.closest('aside,nav,dialog,[data-testid^=hatch-side-chats]')).at(-1)?.dataset.messageId||''""",timeout=2)
+                        if cursor==last and (cursor or time.monotonic()+16>=deadline):break
+                        last=cursor
+                        stop.wait(.45)
+                    if not isinstance(cursor,str):return
+                keys=[{'after':cursor}]
+                # Hydration makes the composer available before the saved
+                # message is mounted. Do not discard the cursor or start over.
+                while True:
+                    if engine.current_acc_id!=req.account:return
+                    snap=reply_snapshot(page,keys)
+                    if snap is not None:break
+                    if time.monotonic()>=deadline:return
+                    stop.wait(.35)
+            else:
+                restore_thread(engine,SimpleNamespace(owner=req.account,previous_thread=req.thread,
+                    previous_send='',previous_proof=req.proof),stop)
+                keys=[{'caption':key} for key in req.keys]
+                snap=reply_snapshot(engine.page,keys)
+                if not snap or snap.get('thread')!=req.thread or snap.get('proof')!=req.proof:return
+            turn=SimpleNamespace(engine=engine,key=keys[0],posted=keys[1:],thread_id='' if main else req.thread,
+                channel=SimpleNamespace(hashes=set(),posted_keys=[] if main else req.posted,pending={}),monitor=Monitor(engine,''))
+            listener=Inbox(turn,snap if main and req.cursor is None else None,[])
+            if main:listener.cursor=cursor
+            else:
+                listener.expected_proof=req.proof
+                listener.delivery=LateReceipt(account=req.account,delivery_id=req.delivery_id)
+            listener.restored=True
+            with lock:
+                if existing(req):return
+                inboxes[listener.token]=listener
+                opening.pop(slot(req),None)
+            ready.set()
+            listener.listen(api)
+        except Exception:
+            # A failed read must never start another send or expose browser data.
+            pass
+        finally:
+            with lock:
+                if listener:
+                    listener.closed.set()
+                    if getattr(api,'_mv_manual',None) is listener:api._mv_manual=None
+                    inboxes.pop(listener.token,None)
+                if opening.get(slot(req)) is ready:opening.pop(slot(req))
+                ready.set()
+            try:engine.close_current_page()
+            finally:api._clear_account_proxy()
+
+    def slot(req):
+        return (req.account,'main',req.cursor) if isinstance(req,MainRequest) else (req.account,req.thread,req.delivery_id)
+
+    def existing(req):
+        if isinstance(req,MainRequest):
+            return next((w for w in list(inboxes.values()) if not w.closed.is_set() and
+                w.account==req.account and w.cursor is not None and (req.cursor is None or req.cursor==w.cursor)),None)
+        return next((w for w in list(inboxes.values()) if not w.closed.is_set() and
+            w.account==req.account and w.thread==req.thread and w.delivery and
+            w.delivery.delivery_id==req.delivery_id and
+            (w.snapshot or {}).get('proof',w.expected_proof)==req.proof),None)
+
+    def obtain(body):
+        with lock:
+            listener=existing(body)
+            if not listener:
+                ready=opening.get(slot(body))
+                if ready is None:
+                    ready=opening[slot(body)]=threading.Event()
+                    threading.Thread(target=open_page,args=(body,ready),daemon=True).start()
+        if not listener:
+            ready.wait(40)
+            with lock:listener=existing(body)
+        if not listener:raise HTTPException(409,'尚未连接原 Muse 会话。')
+        if time.monotonic()-listener.verified_at>=12:
+            raise HTTPException(409,'Muse 正在重新连接，请稍后再试。')
+        return listener
+
+    @api.app.post('/studio-chat/main',include_in_schema=False)
+    def main(body:MainRequest,_=Depends(api.auth)):
+        listener=obtain(body)
+        if body.manual:
+            with lock:
+                listener.moved=''
+                api._mv_manual=listener
+        return dict(account=listener.account,inbox=listener.token,cursor=listener.cursor)
+
+    @api.app.post('/studio-chat/connect',include_in_schema=False)
+    def connect(body:ConnectRequest,_=Depends(api.auth)):
+        if (body.thread=='new' or len(body.keys)!=len(body.posted)+1 or
+                any(not k or len(k)>512 for k in body.keys) or
+                any(not re.fullmatch(r'[\w-]{1,80}',mid) for mid in body.posted)):
+            raise HTTPException(400,'无法核对原会话。')
+        listener=obtain(body)
+        return dict(account=listener.account,thread=listener.thread,inbox=listener.token)
+
+
 def install(api):
     engine = api.engine
     if getattr(engine, '_mv_replies', False):
@@ -1755,6 +1952,7 @@ def install(api):
     original = type(engine)._chat_stream_turn
     channels={}
     inboxes={}
+    install_connections(api,inboxes)
     media={}
 
     @api.app.post('/studio-chat/recovered',include_in_schema=False)
@@ -1807,7 +2005,8 @@ def install(api):
         prompt=NativePrompt(caption,body.files) if body.files else ContextPrompt(caption)
         prompt.listen=True
         prompt.delivery_id=body.delivery_id
-        prompt.preferred_account=body.previous_account
+        prompt.temporary_account=body.temporary_account
+        prompt.preferred_account=body.temporary_account or body.previous_account
         if body.previous_account and not body.detached:
             prompt.owner=body.previous_account
             prompt.previous_thread=body.previous_thread

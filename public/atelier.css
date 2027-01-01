@@ -966,3 +966,24 @@ body>header .bar{height:100%;gap:12px;flex-direction:column;align-items:stretch;
 #mvResetTimeout:hover{background:#3a3053;border-color:#9e87db;color:#f5efff}
 #mvResetTimeout:active{background:#493967}
 @media(max-width:360px){#mvResetTimeout svg{display:none}#mvResetTimeout{padding-inline:5px}}
+
+/* The live identity stays visible even when its table row is filtered out. */
+#operations .mv-pool-head{display:flex;flex-wrap:wrap;align-items:center;justify-content:flex-start;gap:22px}
+#poolConnection{--signal:var(--muted);display:flex;gap:13px;align-items:center;max-width:100%;min-width:0;padding:10px 15px 10px 11px;border-radius:18px;
+ background:linear-gradient(110deg,color-mix(in srgb,var(--accent) 9%,var(--panel)),var(--panel) 75%);border:1px solid var(--line);box-shadow:0 4px 16px #08052409}
+#poolConnection.is-live{--signal:#189268}
+#poolConnection>svg{width:36px;height:36px;padding:7px;flex:none;color:var(--accent);background:color-mix(in srgb,currentColor 11%,transparent);border-radius:12px}
+.mv-pool-who{display:grid;min-width:0;gap:3px}
+#poolCaption{font-weight:500;line-height:1.4;font-size:11px;color:var(--muted);letter-spacing:.05em}
+#poolOwner,#poolCaption,#poolCode{white-space:nowrap;text-overflow:ellipsis;overflow:hidden}
+#poolOwner{font-size:14px;line-height:1.4;color:var(--text);max-width:20em}
+#poolCode{font:12px/1.4 ui-monospace,Consolas,monospace;color:var(--muted);max-width:15em}
+#poolSignal{display:flex;align-items:center;gap:8px;white-space:nowrap;padding:3px 0 3px 16px;border-left:1px solid var(--line);font-size:12px;font-weight:550;color:var(--text)}
+#poolSignal:before{content:"";width:7px;height:7px;border-radius:50%;background:var(--signal);box-shadow:0 0 0 4px color-mix(in srgb,var(--signal) 13%,transparent)}
+#operations #poolBody .mv-switch{display:block;margin:6px 0 0;font:500 12px/18px system-ui;color:var(--accent);background:color-mix(in srgb,currentColor 9%,transparent);border:1px solid color-mix(in srgb,currentColor 20%,transparent);border-radius:9px;padding:3px 10px;white-space:nowrap;cursor:pointer;box-shadow:none}
+#operations #poolBody .mv-switch:enabled:hover{background:color-mix(in srgb,currentColor 18%,var(--panel))}
+#operations #poolBody .mv-switch:disabled{cursor:default}
+#operations #poolBody .mv-current .mv-switch:disabled{color:#189268;opacity:1}
+#poolBody .mv-current td{background-color:color-mix(in srgb,#16bc87 5%,transparent)}
+#poolBody .mv-current td:first-child{box-shadow:inset 3px 0 #19ab79}
+@media(max-width:760px){#poolConnection{width:100%}#poolCode{display:none}#poolSignal{margin-left:auto}#poolConnection>svg{width:30px;height:30px}}

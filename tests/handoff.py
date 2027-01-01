@@ -108,6 +108,24 @@ with tempfile.TemporaryDirectory() as temp:
         assert [v['account'] for v in timing.route]==calls
         assert [v['attempt'] for v in timing.route]==list(range(1,len(calls)+1))
         assert timing.switches==len(calls)-1
+        return calls
+    from types import SimpleNamespace
+    from threading import Event
+    for resource in ('image','video','chat'):
+        selected=api._mv_manual=SimpleNamespace(account='id0002',closed=Event(),moved='')
+        if resource=='chat':
+            reset(3)
+            prompt=rs.ContextPrompt('临时指定')
+            prompt.temporary_account=prompt.preferred_account=selected.account
+            def send_selected(_,text,*args,**kw):
+                if kw['account_id']==selected.account:raise quota('消息额度已用完。')
+                yield '已收到'
+            api.engine.chat_stream.side_effect=send_selected
+            owners=[a['account'] for a in assignments(chat(prompt))]
+        else:owners=generate(resource,300,3,1)
+        assert len(owners)==2 and owners[0]==selected.account and owners[1]!=owners[0],owners
+        assert selected.moved==owners[1] and not pool.busy_accounts
+    del api._mv_manual
     for kind in ('image','video'):
         generate(kind,45,3,2)
         generate(kind,300,11,9)

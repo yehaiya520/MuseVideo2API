@@ -278,8 +278,9 @@ body:has(#operations:not([hidden]) .mc:not([hidden])){background:#fbfbfb}
 #operations .mc .mc-row.mine .mc-body>.mc-text:not(:first-child){border-top-right-radius:6px}
 .mc-row .mc-body>img,.mc-row .mc-body>video{border-radius:20px}
 .mc-row.mine .mc-body>img,.mc-row.mine .mc-body>video{border-bottom-right-radius:6px}
-#operations .mc .mc-row:not(.mine) .mc-body>img:only-of-type{max-width:min(220px,100%);max-height:min(220px,49dvh);border-radius:22px}
-#operations .mc .mc-row:not(.mine) .mc-body>.mc-text+img:only-of-type{border-top-left-radius:6px}
+#operations .mc .mc-row:not(.mine) .mc-body>img{max-width:min(220px,100%);max-height:min(220px,49dvh);border-radius:22px}
+#operations .mc .mc-row:not(.mine) .mc-body>.mc-text+img{border-top-left-radius:6px}
+.mc-body>.mc-arrival{display:block;align-self:center;margin:24px auto 17px;font-size:13px;line-height:18px}
 .mc-row:not(.mine) .mc-body>img,.mc-row:not(.mine) .mc-body>video{border-bottom-left-radius:6px}
 .mc-text{font-weight:400;line-height:1.4}
 #operations .mc .mc-avatar:hover .mc-disc{outline:2px solid #8dbfed88}
@@ -404,6 +405,15 @@ body:has(#operations:not([hidden]) .mc:not([hidden])){background:#fbfbfb}
  background:url('./nailong-work.png') var(--mc-pose,0% 0%) / 200% 200% no-repeat
 }
 .mc.mc-poses-ready[data-mascot] .mc-figure::after{visibility:visible}
+.mc-profile:has(.mc-account:not([hidden])){padding-bottom:28px}
+#operations .mc .mc-profile .mc-account:not([hidden]){
+ display:flex;align-items:center;gap:8px;width:fit-content;max-width:100%;min-width:0;margin:7px auto 0;
+ font:400 12px/20px "Segoe UI",sans-serif;color:var(--subtle,#65686c);white-space:nowrap
+}
+.mc-account span{font-weight:500;flex:none}
+.mc-account b{font-weight:600;color:var(--ink,#202226);min-width:0;overflow:hidden;text-overflow:ellipsis}
+.mc-account code{font:11px/16px ui-monospace,Consolas,monospace;letter-spacing:.035em;flex:none;
+ border-inline-start:1px solid color-mix(in srgb,currentColor 24%,transparent);padding-inline-start:8px}
 .mc-profile strong{font:500 21px/26px "Segoe UI",sans-serif;margin:8px auto 0}
 #operations .mc .mc-profile button{position:absolute;top:calc(var(--profile-top) + var(--portrait) - 29px);left:calc(50% + var(--portrait)*.265);width:32px;height:32px;padding:0;box-shadow:0 0 0 3px #fbfbfb;border-radius:50%;background:#f2f3f4}
 #operations .mc .mc-profile button:hover{background:#e6e7e9}
@@ -418,6 +428,7 @@ body:has(#operations:not([hidden]) .mc:not([hidden])){background:#fbfbfb}
  box-shadow:0 0 0 3px color-mix(in srgb,var(--blue,#3577bf) 12%,transparent)
 }
 @media(min-height:541px){
+ .mc-profile:has(.mc-account:not([hidden])):has(.mc-wait-notice){padding-bottom:5px}
  .mc-profile:has(.mc-wait-notice){padding-bottom:max(10px,calc(var(--profile-gap) - 23px))}
 }
 #operations .mc .mc-wire:not(.online):has(.mc-work-label),#operations .mc .mc-head .mc-working{
@@ -567,6 +578,7 @@ body:has(#operations:not([hidden]) .mc:not([hidden])){background:#fbfbfb}
  .mc-portrait{grid-row:1/3}
  .mc-profile strong{margin:0;font-size:17px}
  .mc-wire{font-size:14px}
+ #operations .mc .mc-profile .mc-account:not([hidden]){grid-column:2;margin:0;gap:5px}
  .mc-wait-notice{grid-column:1/-1;margin-inline-end:-24px}
  #operations .mc .mc-profile button{left:44px;top:32px;width:21px;height:21px;min-height:21px}
 }
@@ -674,6 +686,7 @@ body:has(#operations:not([hidden]) .mc:not([hidden])){background:#fbfbfb}
    background:var(--surface);color:var(--ink);border-color:var(--edge)
  }
  & .mc-box:focus-within{border-color:#678cba;box-shadow:var(--shadow)}
+ & .mc-account b{color:var(--ink)}
  & .mc-profile button{box-shadow:0 0 0 3px var(--base)}
  & :is(.mc-stamp,.mc-empty,.mc-hint,.mc-actions,.mc-quote-info,.mc-head .mc-working,.mc-memory p,.mc-memory label,.mc-hits span,.mc-search-count,.mc-caption small,.mc-player,.mc-wire,.mc-task>span,.mc-side-close,.mc-rail button,.mc-pair,.mc-receipt,.mc-follow>small){color:var(--subtle)}
  & :is(.mc-empty strong,.mc-quote-info span,.mc-task strong,.mc-filters button,.mc-space-copy h2,.mc-search input,.mc-bar textarea){color:var(--ink)}

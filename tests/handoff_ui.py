@@ -16,6 +16,9 @@ def serve(route):
         if file.is_file():return route.fulfill(path=str(file))
     if path.startswith('/v1/media/') and path.endswith('.mp4'):
         return route.fulfill(content_type='video/mp4',body=clip)
+    if path=='/studio-chat/main':
+        assert r.post_data_json['account'] in owners and not r.post_data_json['manual']
+        return route.fulfill(status=409,json={})
     if r.method=='POST':
         posts.append((path,r.post_data_json))
         return route.fulfill(json={'queued':True})
