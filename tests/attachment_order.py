@@ -36,6 +36,13 @@ def run(root, clip, live=False):
           window.fetch=(url,opts)=>{
             if(!String(url).endsWith('/studio-chat/turn'))return orig(url,opts);
             window.sent=JSON.parse(opts.body);
+            if(window.rejection){
+              const {source,message}=window.rejection;
+              const delta={mv_activity:{account:'demo',not_sent:true,closed:true,attachment_source:source},content:''};
+              const events=[{choices:[{delta}]},{error:{message}}];
+              return Promise.resolve(new Response(events.map(e=>'data: '+JSON.stringify(e)+'\n\n').join(''),
+                {headers:{'content-type':'text/event-stream'}}))
+            }
             return Promise.resolve(new Response(new ReadableStream({start(c){
               const delta={mv_activity:{account:'demo',channel:'stream'},content:'收到'};
               c.enqueue(new TextEncoder().encode('data: '+JSON.stringify({choices:[{delta}]})+'\n\n'));
@@ -79,6 +86,24 @@ def run(root, clip, live=False):
         def verify(payload,expected):
             assert [(a['name'],base64.b64decode(a['data'].split(',')[1])) for a in payload['files']]==[
                 (f['name'],f['buffer']) for f in expected]
+        # An actual native rejection and a local preflight failure both
+        # preserve the draft for re-edit. Neither is assistant Markdown.
+        for source,message in [('muse','图片太大，无法附加。请试试较小的副本。'),('local','输入框附件发生变化。')]:
+            p.evaluate('v=>window.rejection=v',dict(source=source,message=message))
+            if source=='muse':
+                p.fill('.mc textarea','保留原文')
+                files.set_input_files([movie,img,img])
+            p.locator('.mc [data-act=send]').click()
+            expected=message if source=='muse' else '工作台 · 消息未发送。'+message
+            row=p.locator('.mc-row[id$="-0"]').last
+            expect(row.locator('.mc-hint[role=status]')).to_have_text(expected)
+            assert not row.locator('.mc-text').count()
+            verify(p.evaluate('window.sent'),[movie,img,img])
+            row.get_by_text('重新编辑',exact=True).click()
+            order(movie,img,img)
+            assert p.input_value('.mc textarea')=='保留原文'
+        for _ in range(3):chips.first.locator('button[aria-label^="移除"]').click()
+        p.evaluate('delete window.rejection;delete window.sent')
         p.fill('.mc textarea','原样发送')
         files.set_input_files([img,movie,notes,sound])
         order(img,movie,notes,sound)

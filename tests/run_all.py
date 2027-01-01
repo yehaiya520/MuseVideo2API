@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 TESTS = ('reply_test', 'native_layout', 'follow_order', 'switch_test', 'handoff', 'handoff_ui', 'connected_inbox', 'schedules', 'delivery_test', 'documents', 'markdown_editor', 'prompts', 'continuation_test',
          'late_clip', 'ui', 'directions', 'updates', 'deployment', 'restart_service', 'task_sidebar', 'task_copy', 'task_owners', 'task_media',
          'task_load', 'media_resilience',
-         'attachment_preview', 'attachment_order', 'reference_layout', 'preview_nav', 'studio_draft', 'chat_recovery', 'chat_stress', 'chat_choices', 'theme', 'mascot', 'voice_input', 'conversation')
+         'attachment_preview', 'attachment_receipt', 'attachment_order', 'reference_layout', 'preview_nav', 'studio_draft', 'chat_recovery', 'chat_stress', 'chat_choices', 'theme', 'mascot', 'voice_input', 'conversation')
 
 
 def main():
@@ -32,7 +32,7 @@ def main():
         sys.path.insert(0, str(ROOT))
         from continuation_test import synth
         clip = synth(Path(temp)/'test.mp4', size='240x320', seconds=4)
-        extra = {'reference_layout': [clip], 'preview_nav': [clip], 'deployment': [engine], 'reply_test': [engine], 'switch_test': [engine], 'handoff': [engine], 'studio_draft': [ROOT, clip], 'task_media': [ROOT, clip]}
+        extra = {'attachment_receipt': [engine], 'reference_layout': [clip], 'preview_nav': [clip], 'deployment': [engine], 'reply_test': [engine], 'switch_test': [engine], 'handoff': [engine], 'studio_draft': [ROOT, clip], 'task_media': [ROOT, clip]}
         groups = [(name, [sys.executable, ROOT/'tests'/(name+'.py'), *extra.get(name, [])])
                   for name in TESTS]
         groups.append(('attachment_mp4', [sys.executable, ROOT/'tests/attachment_preview.py', ROOT, clip]))

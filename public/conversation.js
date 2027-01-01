@@ -1228,6 +1228,7 @@
  const statusLine=node('span','mc-wire','检查连接中'),detail=node('dialog','mc-detail');
  const badge=node('div','mc-profile'),head=q('.mc-head'),mascot=q('.mc-avatar');
  const working=node('small','mc-working');
+ const legacyAttachmentError='内部错误: Muse 未确认附件已添加。';
  const waitNotice=node('small','mc-wait-notice','工作台 · 仍在等待 Muse，消息接收保持开启');
  waitNotice.setAttribute('role','status');
  // Normalized silhouettes for the existing opaque artwork, including the
@@ -2027,7 +2028,10 @@
      drawFollowups(r)
    }
    if(info.thread)bindThread(r,info.account,info.thread,info.proof);
-   if(info.not_sent===true)r.notSent=true;
+   if(info.not_sent===true){
+     r.notSent=true;
+     if(['local','muse'].includes(info.attachment_source))r.attachmentSource=info.attachment_source
+   }
    if(info.stopped)r.stopped=true;
    if(info.assignment||info.thread||info.stopped||info.not_sent)save(r);
    if(info.inbox)listen(r,info.inbox);
@@ -2332,7 +2336,7 @@
    }
    if(!original?.length)events.sort((a,b)=>a.at-b.at);
    const last=r?.receivedAt||t?.updated_at*1000||events.at(-1).at;
-   const description=String((r?.recovered?'已在本机补拼完整视频':'')||native?.description||r?.nativeSummary||native?.reply||r?.mediaReply||r?.answer||t?.error||(paused&&done?'服务端已完成，可取回结果':r?.error)||r?.partial||(r&&summary(r))||(done?(labels[t?.kind]||'')+'任务已完成':failed?'任务未能完成':t?mvStage(t)[0]:events.at(-1).label));
+   const description=String((r?.recovered?'已在本机补拼完整视频':'')||native?.description||r?.nativeSummary||native?.reply||r?.mediaReply||r?.answer||t?.error||(paused&&done?'服务端已完成，可取回结果':attachmentErrorText(r))||r?.partial||(r&&summary(r))||(done?(labels[t?.kind]||'')+'任务已完成':failed?'任务未能完成':t?mvStage(t)[0]:events.at(-1).label));
    if(receiving)events.push({label:'工作台正在接收视频',at:last,account,body:'Muse 已返回视频卡片，正在取回可播放的文件。'});
    if(done||failed||blocked){
      const terminal=events.find(e=>!e.history&&!e.section&&(e.label===state||done&&/^(Completed|Done)$/i.test(e.label)));
@@ -3187,8 +3191,13 @@
      return answer.slice(0,answer.length-tail.length+footer.index).trimEnd();
    return answer
  }
+ function attachmentErrorText(r){
+   if(!r?.error||!r.notSent||r.attachmentSource!=='local')return r?.error;
+   const reason=r.error===legacyAttachmentError?'旧版工作台未识别到附件，可重新编辑后发送。':r.error;
+   return '工作台 · 消息未发送。'+reason
+ }
  function summary(r,full=false){
-   return [answerText(r)||r.output?.name||r.error,...(r.widgets||[]).map(w=>
+   return [answerText(r)||r.output?.name||attachmentErrorText(r),...(r.widgets||[]).map(w=>
      w.kind==='choices'?'可选回复：'+w.options.join(' / '):w.kind==='markdown'?w.name+'\n'+(full?w.text||'':w.text?.slice(0,1800)||w.preview||''):w.name||w.text
    )].filter(Boolean).join('\n')
  }
@@ -3978,7 +3987,8 @@
    }else previous.replaceWith(next)
  }
  function render(r,mine=false,lazy=false){
-   const text=mine?r.prompt:answerText(r)||r.error||'';
+   const attachmentFailure=!mine&&r.notSent&&r.attachmentSource&&r.error&&!answerText(r);
+   const text=mine?r.prompt:attachmentFailure?'':answerText(r)||r.error||'';
    const assets=mine?r.attachments:replyAssets(r);
    const row=node('div','mc-row'+(mine?' mine':'')),body=node('div','mc-body'),actions=node('div','mc-actions');
    row.id='turn-'+r.time+'-'+Number(mine);
@@ -4063,6 +4073,12 @@
        body.append(el);
        if(!mine){nativeChoices(r,el,layout,index);group('text',[el])}
      }
+   }
+   if(attachmentFailure){
+     // Composer alerts are literal UI text, never generated Markdown.
+     const hint=node('div','mc-hint',attachmentErrorText(r));
+     hint.style.whiteSpace='pre-wrap';
+     hint.setAttribute('role','status');body.append(hint)
    }
    if(!mine&&r.referenceOnly){
      const link=node('a','mc-hint','下载原附件（未确认为成片）');
@@ -4553,7 +4569,7 @@
      const next=nextPending(r);
      liveKey='';ending=true;controller=null;delete r.liveQuestion;delete r.work;delete r.liveLabel;settle(r);
      try{
-       if(r.error)record(r,'本轮中断',r.error);
+       if(r.error)record(r,r.attachmentSource?'附件未发送':'本轮中断',attachmentErrorText(r));
        else if(!r.inboxStatus)r.receivedAt=Date.now();
        r.receipt=finalReceipt(r);
        drawReceipt(r);drawFollowups(r);
@@ -5075,6 +5091,12 @@
    }catch{}
    for(const [i,r] of rows.entries()){
      const lazy=i<rows.length-8;
+     // This legacy error was raised before Send. Preserve the record and
+     // allow re-edit to resolve its last verified predecessor.
+     if(r.kind==='chat'&&!r.thread&&!r.receipt&&!hasReply(r)&&r.attachments?.length&&
+        !r.attachmentSource&&r.error===legacyAttachmentError){
+       r.notSent=true;r.attachmentSource='local'
+     }
      if(!r.job||r.error)settle(r);
      else for(const f of r.followups||[])if(f.state==='pending'||f.state==='posting')f.state='unknown';
      if(r.answer&&!r.replyFormat){

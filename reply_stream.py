@@ -238,70 +238,200 @@ def stage_files(files, directory):
     return paths,total
 
 
+class ComposerAlert(AttachmentError):
+    """Verbatim rejection shown by the native composer."""
+
+
+# The placeholder now lives in the text row. The attachment tray is its
+# sibling. Anchor to the same textarea as Send, never to the whole document.
+_COMPOSER = r"""
+const ta=document.querySelector('textarea');
+const outside='aside,nav,dialog,[role=dialog],[hidden],[inert],[aria-hidden=true],[class*=chat-user-bubble],[class~="group/msg"],.hatch-chat-groupable-bubble,[data-testid^=hatch-status-panel]';
+const roots=[];
+if(ta&&!ta.closest(outside)){
+    for(let el=ta.parentElement;el&&roots.length<6;el=el.parentElement){
+        if(el.matches('main,body,html,[role=main]')||el.querySelectorAll('textarea').length>1)break;
+        roots.push(el);
+        if(el.matches('form'))break;
+    }
+}
+function nearest(selector,match){
+    for(const root of roots){
+        const hits=Array.from(root.querySelectorAll(selector)).filter(el=>!el.closest(outside)&&match(el));
+        if(hits.length)return hits;
+    }
+    return [];
+}
+function uploadInput(){
+    for(const root of roots){
+        const file=Array.from(root.querySelectorAll('input[type=file]')).find(f=>!f.parentElement.closest(outside));
+        if(file)return file;
+    }
+    return null;
+}
+function chips(){
+    return nearest('button[aria-label],[role=button][aria-label]',b=>
+        /^(?:remove\s+attachment|移除附件|删除附件)/i.test(b.getAttribute('aria-label').trim()));
+}
+"""
+_COMPOSER_COUNT = "(()=>{"+_COMPOSER+"return chips().length})()"
+_COMPOSER_ALERT = "(()=>{"+_COMPOSER+r"""
+const rx=/too\s+large\s+to\s+attach|too\s+large\s*\(\d+\s*MP\)|failed\s+to\s+(?:attach|upload)|(?:file|video)\s+size\s+is\s+limited|couldn['’]t\s+(?:upload|attach)|unsupported\s+file\s+type|upload\s+failed|图片过大|文件过大|无法附加|无法上传|上传失败|不支持的文件类型|(?:文件|视频)大小超出/i;
+const visible=el=>el.getClientRects().length&&getComputedStyle(el).visibility!=='hidden';
+const text=el=>(el.innerText||'').trim();
+const alert=nearest('[role=alert]',el=>visible(el)&&text(el))[0];
+if(alert)return text(alert);
+const notices=Array.from(document.querySelectorAll('[role=alert],[role=status]'));
+const toast=notices.find(el=>!el.closest(outside)&&visible(el)&&rx.test(text(el)));
+if(toast)return text(toast);
+for(const root of roots){
+    const match=Array.from(root.querySelectorAll('p,span,div')).reverse().find(el=>
+        !el.contains(ta)&&!el.closest(outside)&&!el.querySelector('button[aria-label]')&&visible(el)&&rx.test(text(el)));
+    if(match)return text(match);
+}
+return '';
+})()"""
+
+
+def install_composer(engine):
+    engine._ATTACHED_COUNT_JS=_COMPOSER_COUNT
+    engine._FILE_INPUT_JS="(()=>{"+_COMPOSER+"return uploadInput()})()"
+    engine._COMPOSER_ALERT_JS=_COMPOSER_ALERT
+
+    def clear(self):
+        # Never click a history, document or scheduled task's Delete action.
+        try:
+            removed=self.page.js("(()=>{"+_COMPOSER+"""
+                const file=uploadInput();
+                const buttons=chips();
+                buttons.forEach(b=>b.click());
+                if(file)file.value='';
+                return buttons.length;
+            })()""")
+            if removed:time.sleep(.3)
+        except Exception:
+            pass
+    engine._clear_attachments=MethodType(clear,engine)
+
+
+def attachment_wait(engine, label):
+    relay=_chat_relay.get()
+    if relay and relay.progress:
+        relay.progress(Activity(engine,label,waiting=True))
+        return True
+    return False
+
+
 def mount_files(engine, paths, stopped):
     """Mount originals in the active composer, never submit a partial set."""
-    count=lambda:int(engine.page.js(engine._ATTACHED_COUNT_JS) or 0)
+    count=lambda:engine.page.js(engine._ATTACHED_COUNT_JS)
     expected=count()
+    if type(expected) is not int:
+        raise AttachmentError('未能读取输入框附件。')
     if expected+len(paths)>10:
         raise AttachmentError('连同原素材最多 10 个附件。')
-    for path,digest in paths:
+    # Muse processes one multi-selection differently from successive changes
+    # (including its own size checks). Do not reorder, convert or retry files.
+    files=[path for path,_ in paths]
+    multi=len(files)>1 and engine.page.js("(()=>{"+_COMPOSER+"return !!uploadInput()?.multiple})()") is True
+    batches=[files] if multi else [[path] for path in files]
+    for index,batch in enumerate(batches,1):
         if stopped():
             raise AttachmentError('已停止上传。')
-        engine._set_input_files([path])
-        expected+=1
-        deadline=time.monotonic()+25
+        if count()!=expected:
+            raise AttachmentError('输入框附件发生变化。')
+        try:
+            engine._set_input_files(batch)
+        except Exception as exc:
+            alert=engine._read_composer_alert()
+            if alert:raise ComposerAlert(alert) from exc
+            raise AttachmentError('未能添加附件。' if multi else f'未能添加第 {index} 个附件。') from exc
+        baseline=expected
+        expected+=len(batch)
+        reminder=time.monotonic()+25
         while True:
             if stopped():
                 raise AttachmentError('已停止上传。')
             alert=engine._read_composer_alert()
             if alert:
-                raise AttachmentError(str(alert)[:500])
-            if count()==expected:
+                raise ComposerAlert(alert)
+            actual=count()
+            if type(actual) is int and actual==expected:
                 break
-            if time.monotonic()>deadline:
-                raise AttachmentError('Muse 未确认附件已添加。')
+            if type(actual) is not int or not baseline<=actual<expected:
+                raise AttachmentError('输入框附件发生变化。')
+            if time.monotonic()>=reminder:
+                label=f'正在等待附件显示（{actual}/{expected}）'
+                if not attachment_wait(engine,label):
+                    raise AttachmentError(label+'，尚未提交。')
+                reminder=time.monotonic()+25
             time.sleep(.2)
     return expected
 
 
 def send_files(engine, text, paths, stopped):
-    # Do not fall back to Enter while uploads are pending. It could submit
-    # the instruction without its references or interrupt the original job.
-    if engine.page.js(engine._ATTACHED_COUNT_JS):
-        raise AttachmentError('Muse 输入框仍有附件，请先核对原对话。')
+    # No Enter fallback. Check text, chips and button in the same browser
+    # tick, so a concurrent render cannot turn this into a text-only send.
+    if engine.page.js(engine._ATTACHED_COUNT_JS)!=0:
+        raise AttachmentError('请先核对原对话中的附件。')
+    if engine.page.js("(()=>{const t=document.querySelector('textarea');return !!t&&!t.value&&!t.disabled})()") is not True:
+        raise AttachmentError('输入框尚未就绪或已有草稿。')
+    # An ambiguous click must never trigger another submit or clear a new draft.
     clicked=False
+    value=json.dumps(text.replace('\r\n','\n').replace('\r','\n'))
     try:
         expected=mount_files(engine,paths,stopped)
         if text:
-            engine.page.js("""(t=>{const a=document.querySelector('textarea');
+            ready=engine.page.js("""(t=>{const a=document.querySelector('textarea');
+              if(!a||a.value||a.disabled)return false;
               a.focus();Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,'value').set.call(a,t);
               a.dispatchEvent(new Event('input',{bubbles:true}));
-              a.dispatchEvent(new Event('change',{bubbles:true}))})("""+json.dumps(text)+')')
-        deadline=time.monotonic()+35
-        while not stopped() and time.monotonic()<deadline:
+              a.dispatchEvent(new Event('change',{bubbles:true}));return true})("""+value+')')
+            if ready is not True:
+                raise AttachmentError('输入框已变化。')
+        submit="""(()=>{const a=document.querySelector('textarea');
+            const alert="""+engine._COMPOSER_ALERT_JS+""";
+            if(alert)return {alert};
+            if(!a||a.value!=="""+value+"||"+engine._ATTACHED_COUNT_JS+"!=="+str(expected)+""")return 'changed';
+            const b="""+engine._SEND_BUTTON_JS+""";
+            if(!b||a.disabled||"""+engine._SEND_DISABLED_JS+""")return 'pending';
+            b.click();return 'clicked';
+        })()"""
+        reminder=time.monotonic()+35
+        while not stopped():
             time.sleep(.25)
-            alert=engine._read_composer_alert()
-            if alert:
-                raise AttachmentError(str(alert)[:500])
-            state=json.loads(engine.page.js(engine._SEND_STATE_JS))
-            if state['btn']!=1:
-                continue
-            if state['v']!=text.replace('\r\n','\n') or engine.page.js(engine._ATTACHED_COUNT_JS)!=expected:
-                raise AttachmentError('输入内容或附件数量发生变化。')
-            if stopped():
-                break
+            if stopped():break
             clicked=True
-            if engine._click_send()=='clicked':
+            try:
+                state=engine.page.js(submit)
+            except Exception as exc:
+                raise RuntimeError('未能确认发送结果，请核对原对话。') from exc
+            if state=='clicked':
                 return
+            if isinstance(state,dict) and state.get('alert'):
+                clicked=False
+                raise ComposerAlert(state['alert'])
+            if state=='changed':
+                clicked=False
+                raise AttachmentError('输入内容或附件数量发生变化。')
+            if state!='pending':
+                # The browser may have clicked before losing its response.
+                raise RuntimeError('未能确认发送结果，请核对原对话。')
             clicked=False
-        raise AttachmentError('Muse 未开放发送，附件和文字已保留。')
+            if time.monotonic()>=reminder:
+                if not attachment_wait(engine,'正在等待附件上传和发送按钮就绪'):
+                    raise AttachmentError('发送按钮尚未就绪。')
+                reminder=time.monotonic()+35
+        raise AttachmentError('已停止上传。')
     finally:
         if not clicked:
-            # Only clear the draft we mounted ourselves.
-            engine.page.js("""(t=>{const a=document.querySelector('textarea');if(a&&a.value===t){
-              Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,'value').set.call(a,'');
-              a.dispatchEvent(new Event('input',{bubbles:true}))}})("""+json.dumps(text)+')')
-            engine._clear_attachments()
+            try:
+                engine.page.js("""(t=>{const a=document.querySelector('textarea');if(a&&a.value===t){
+                  Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,'value').set.call(a,'');
+                  a.dispatchEvent(new Event('input',{bubbles:true}))}})("""+value+')')
+                engine._clear_attachments()
+            except Exception:
+                pass
 
 
 class FollowUp(BaseModel):
@@ -639,6 +769,7 @@ class ChatRelay:
     """One worker owns the lease and the staged files for one logical turn."""
     def __init__(self, prompt):
         self.original=prompt
+        self.progress=None
         self.inbox=None
         self.confirmed={}
         self.uploads={}
@@ -1299,8 +1430,9 @@ def chat_scheduler(api, inboxes=None):
     from delivery import quota_memory, record_lease_use
     memory=quota_memory(api)
 
-    def attempts(prompt,timeout,account_id,images,stop,passive):
+    def attempts(prompt,timeout,account_id,images,stop,passive,emit):
         relay=ChatRelay(prompt)
+        if getattr(prompt,'listen',False):relay.progress=emit
         # The compatibility endpoint rotates a candidate before acquiring the
         # real lease. Preserve conversation affinity, never force a busy owner.
         account_id=getattr(prompt,'preferred_account',None) or account_id
@@ -1505,7 +1637,7 @@ def chat_scheduler(api, inboxes=None):
                 else:
                     return
                 try:
-                    for part in attempts(prompt,deadline-time.monotonic(),account_id,reference_images,stop,passive):
+                    for part in attempts(prompt,deadline-time.monotonic(),account_id,reference_images,stop,passive,emit):
                         emit(part)
                 finally:
                     api.GEN_LOCK.release()
@@ -2064,6 +2196,7 @@ def install(api):
         return
     from chat_documents import attach_markdown
     attach_markdown(api)
+    install_composer(engine)
     original = type(engine)._chat_stream_turn
     channels={}
     inboxes={}
@@ -2279,10 +2412,13 @@ def install(api):
             if not turn.card:
                 raise
         except AttachmentError as exc:
-            if turn.relay and quota_notice(str(exc)) and not turn.out:
+            if isinstance(exc,ComposerAlert) and turn.relay and quota_notice(str(exc)) and not turn.out:
                 if native:yield Activity(self,official_notice=str(exc))
                 raise api.MuseQuotaExhaustedError(str(exc)) from exc
-            raise
+            if native:
+                yield Activity(self,'附件未发送',not_sent=True,closed=True,
+                               attachment_source='muse' if isinstance(exc,ComposerAlert) else 'local')
+            raise api.MuseGenerationError(str(exc)) from exc
         finally:
             if turn.channel:
                 with turn.channel.lock:
