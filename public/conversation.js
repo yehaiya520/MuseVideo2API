@@ -4004,8 +4004,8 @@
    }else previous.replaceWith(next)
  }
  function render(r,mine=false,lazy=false){
-   const attachmentFailure=!mine&&r.notSent&&r.attachmentSource&&r.error&&!answerText(r);
-   const text=mine?r.prompt:attachmentFailure?'':answerText(r)||r.error||'';
+   const preflightFailure=!mine&&r.notSent&&r.error&&!answerText(r);
+   const text=mine?r.prompt:preflightFailure?'':answerText(r)||r.error||'';
    const assets=mine?r.attachments:replyAssets(r);
    const row=node('div','mc-row'+(mine?' mine':'')),body=node('div','mc-body'),actions=node('div','mc-actions');
    row.id='turn-'+r.time+'-'+Number(mine);
@@ -4091,7 +4091,7 @@
        if(!mine){nativeChoices(r,el,layout,index);group('text',[el])}
      }
    }
-   if(attachmentFailure){
+   if(preflightFailure){
      // Composer alerts are literal UI text, never generated Markdown.
      const hint=node('div','mc-hint',attachmentErrorText(r));
      hint.style.whiteSpace='pre-wrap';
@@ -4270,7 +4270,7 @@
    while(prior&&prior.time>r.since&&prior.previousTime<prior.time&&
          prior.error&&!prior.thread&&!prior.receipt&&!hasReply(prior)&&
          (!prior.account||prior.account===previousAccount)&&
-         (prior.notSent===true||prior.error==='内部错误: 未能核对原 Muse 会话，消息未发送。请检查原对话后重试。')){
+         prior.notSent===true){
      prior=byTime.get(prior.previousTime)
    }
    if(prior&&prior.time<=r.since)prior=null;
@@ -4587,7 +4587,7 @@
      const next=nextPending(r);
      liveKey='';ending=true;controller=null;delete r.liveQuestion;delete r.work;delete r.liveLabel;settle(r);
      try{
-       if(r.error)record(r,r.attachmentSource?'附件未发送':'本轮中断',attachmentErrorText(r));
+       if(r.error)record(r,r.attachmentSource?'附件未发送':r.notSent?'消息未发送':'本轮中断',attachmentErrorText(r));
        else if(!r.inboxStatus)r.receivedAt=Date.now();
        r.receipt=finalReceipt(r);
        drawReceipt(r);drawFollowups(r);
@@ -5115,6 +5115,8 @@
         !r.attachmentSource&&r.error===legacyAttachmentError){
        r.notSent=true;r.attachmentSource='local'
      }
+     if(r.kind==='chat'&&!r.thread&&!r.receipt&&!hasReply(r)&&
+        r.error==='内部错误: 未能核对原 Muse 会话，消息未发送。请检查原对话后重试。')r.notSent=true;
      if(!r.job||r.error)settle(r);
      else for(const f of r.followups||[])if(f.state==='pending'||f.state==='posting')f.state='unknown';
      if(r.answer&&!r.replyFormat){

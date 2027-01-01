@@ -314,7 +314,7 @@ def install_composer(engine):
     engine._clear_attachments=MethodType(clear,engine)
 
 
-def attachment_wait(engine, label):
+def preflight_wait(engine, label):
     relay=_chat_relay.get()
     if relay and relay.progress:
         relay.progress(Activity(engine,label,waiting=True))
@@ -362,14 +362,14 @@ def mount_files(engine, paths, stopped):
                 raise AttachmentError('输入框附件发生变化。')
             if time.monotonic()>=reminder:
                 label=f'正在等待附件显示（{actual}/{expected}）'
-                if not attachment_wait(engine,label):
+                if not preflight_wait(engine,label):
                     raise AttachmentError(label+'，尚未提交。')
                 reminder=time.monotonic()+25
             time.sleep(.2)
     return expected
 
 
-def send_files(engine, text, paths, stopped):
+def send_files(engine, text, paths, stopped, binding=None):
     # No Enter fallback. Check text, chips and button in the same browser
     # tick, so a concurrent render cannot turn this into a text-only send.
     if engine.page.js(engine._ATTACHED_COUNT_JS)!=0:
@@ -389,12 +389,17 @@ def send_files(engine, text, paths, stopped):
               a.dispatchEvent(new Event('change',{bubbles:true}));return true})("""+value+')')
             if ready is not True:
                 raise AttachmentError('输入框已变化。')
+        guard=''
+        if binding:
+            check,last=binding
+            guard="if(JSON.stringify("+check+")!==JSON.stringify("+json.dumps(last)+"))return 'thread';"
         submit="""(()=>{const a=document.querySelector('textarea');
             const alert="""+engine._COMPOSER_ALERT_JS+""";
             if(alert)return {alert};
             if(!a||a.value!=="""+value+"||"+engine._ATTACHED_COUNT_JS+"!=="+str(expected)+""")return 'changed';
             const b="""+engine._SEND_BUTTON_JS+""";
             if(!b||a.disabled||"""+engine._SEND_DISABLED_JS+""")return 'pending';
+            """+guard+"""
             b.click();return 'clicked';
         })()"""
         reminder=time.monotonic()+35
@@ -411,6 +416,9 @@ def send_files(engine, text, paths, stopped):
             if isinstance(state,dict) and state.get('alert'):
                 clicked=False
                 raise ComposerAlert(state['alert'])
+            if state=='thread':
+                clicked=False
+                raise AttachmentError('原 Muse 会话在上传期间发生变化，请先核对。')
             if state=='changed':
                 clicked=False
                 raise AttachmentError('输入内容或附件数量发生变化。')
@@ -419,7 +427,7 @@ def send_files(engine, text, paths, stopped):
                 raise RuntimeError('未能确认发送结果，请核对原对话。')
             clicked=False
             if time.monotonic()>=reminder:
-                if not attachment_wait(engine,'正在等待附件上传和发送按钮就绪'):
+                if not preflight_wait(engine,'正在等待附件上传和发送按钮就绪'):
                     raise AttachmentError('发送按钮尚未就绪。')
                 reminder=time.monotonic()+35
         raise AttachmentError('已停止上传。')
@@ -1715,6 +1723,7 @@ class Turn:
         self.next_video = 0
         self.heartbeat = 0
         self.card = None
+        self.binding = None
 
 
     def __getattr__(self, key):
@@ -1743,7 +1752,7 @@ class Turn:
         self.channel.hashes.update(digest for _,digest in paths)
         text=str(prompt)
         self.key={'caption':message_key(text)} if text else {'attachment':self.page.js(FILE_GROUPS+'.length')}
-        send_files(self.engine,text,paths,self.channel.stop.is_set)
+        send_files(self.engine,text,paths,self.channel.stop.is_set,self.binding)
 
     def _poll_chat(self):
         now=time.monotonic()
@@ -1912,27 +1921,87 @@ def restore_thread(engine, original, stop):
     target='https://muse.ai/thread/'+thread
     page=engine.page
     check='location.origin+location.pathname==='+json.dumps(target)+' && !!document.querySelector("textarea") && '+LAST_USER
-    def verified():
-        return engine.current_acc_id==original.owner and matches_thread(
-            page.js(check,timeout=2),thread,original.previous_send,getattr(original,'previous_proof',''))
-    if stop.is_set():return
-    try:ready=verified()
-    except Exception:ready=False
-    if not ready and not stop.is_set():
+    # Keep the browser check and the click bound to the same route and bubble.
+    # Never retry a submit. Navigation recovery is confined to this preflight.
+    def read():
         try:
-            page.send('Page.navigate',{'url':target})
-        except Exception as exc:
-            raise ThreadNotVerified('工作台无法打开原 Muse 会话，消息未发送。请稍后重试。') from exc
-    deadline=time.monotonic()+25
-    while time.monotonic()<deadline and not stop.is_set():
-        try:
-            if verified() and engine._wait_ws_ready(page,timeout=2) and verified():
-                return
+            return page.js(check,timeout=2)
         except Exception:
-            pass  # Chromium replaces the execution context during navigation.
-        stop.wait(.2)
-    if not stop.is_set():
-        raise ThreadNotVerified('工作台未能核对原 Muse 会话，消息未发送。请检查原对话后重试。')
+            return None  # Navigation replaces Chromium's execution context.
+
+    def matches(last):
+        return matches_thread(last,thread,original.previous_send,getattr(original,'previous_proof',''))
+
+    def require_owner():
+        if engine.current_acc_id!=original.owner or engine.page is not page:
+            raise ThreadNotVerified('工作台未发送消息。原 Muse 会话账号或页面已变更。')
+
+    def navigate():
+        require_owner()
+        try:
+            response=page.send('Page.navigate',{'url':target},timeout=8)
+            result=response.get('result',response) if isinstance(response,dict) else {}
+            return isinstance(result,dict) and bool(result.get('errorText'))
+        except Exception:
+            # A navigation response can time out while the page is mounting.
+            return True
+
+    if stop.is_set():return
+    failed=False
+    if not matches(read()) and not stop.is_set():
+        failed=navigate()
+    reminder=time.monotonic()+25
+    conflict=None
+    while not stop.is_set():
+        require_owner()
+        now=time.monotonic()
+        if now>=reminder:
+            # An interactive turn has a stop control and a progress channel.
+            # A background reader has its own retry loop and must release its slot.
+            if not preflight_wait(engine,'正在等待原 Muse 会话就绪，尚未发送'):
+                raise ThreadNotVerified('工作台未能核对原 Muse 会话，消息未发送。请检查原对话后重试。')
+            reminder=now+25
+            try:
+                state=page.js(THREAD_STATE.replace('__TARGET__',json.dumps(target)),timeout=2)
+            except Exception:
+                state=None
+            if stop.is_set():return
+            if state=='login':
+                raise ThreadNotVerified('工作台未发送消息。请先在 Muse 恢复原账号登录。')
+            if state in ('failed','redirect') or (failed and state=='empty'):
+                failed=navigate()
+                conflict=None
+                continue
+        last=read()
+        if isinstance(last,dict) and ('text' in last or last.get('file') is True):
+            try:
+                ready=engine._wait_ws_ready(page,timeout=2)
+            except Exception:
+                ready=False
+            if ready and not stop.is_set() and last==read():
+                require_owner()
+                if matches(last):
+                    return '('+check+')',last
+                # A different, fully mounted message is evidence of a conflict.
+                # Empty history, a missing composer and a busy socket are not.
+                if conflict is None or last!=conflict[0]:
+                    conflict=(last,now)
+                elif now-conflict[1]>=3:
+                    raise ThreadNotVerified('工作台未发送消息。Muse 原会话的最新用户消息已变化，请先核对。')
+            else:
+                conflict=None
+        else:
+            conflict=None
+        stop.wait(.25)
+
+
+THREAD_STATE="""(()=>{
+    if(document.documentURI.startsWith('chrome-error:'))return 'failed';
+    if(document.readyState!=='complete'||!navigator.onLine)return 'loading';
+    if(location.origin==='https://muse.ai'&&/^\\/(login|sign-in)(\\/|$)/.test(location.pathname))return 'login';
+    if(location.origin+location.pathname!==__TARGET__)return 'redirect';
+    return document.querySelector('textarea')?'ready':'empty'
+})()"""
 
 
 RECEIVER_READY="""location.origin==='https://muse.ai' && navigator.onLine &&
@@ -2331,7 +2400,7 @@ def install(api):
                 if getattr(turn.relay.original,'previous_thread','') and turn.relay.original.owner==self.current_acc_id:
                     yield Activity(self,'正在核对原 Muse 会话')
                 try:
-                    restore_thread(self,turn.relay.original,stop_event)
+                    turn.binding=restore_thread(self,turn.relay.original,stop_event)
                 except ThreadNotVerified as exc:
                     yield Activity(self,'原会话未核实，未发送',not_sent=True,closed=True)
                     raise api.MuseGenerationError(str(exc)) from exc

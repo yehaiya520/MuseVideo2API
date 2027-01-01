@@ -200,7 +200,10 @@ def run(p):
       await new Promise(ok=>tx.oncomplete=ok);db.close();return time
     }""")
     reload()
-    p.locator(f'#turn-{failed}-0').get_by_text('重新编辑').click()
+    status=p.locator(f'#turn-{failed}-0')
+    expect(status.locator('.mc-hint[role=status]')).to_contain_text('未能核对')
+    assert not status.locator('.mc-text').count()
+    status.get_by_text('重新编辑').click()
     p.locator('.mc [data-act=send]').click()
     p.wait_for_function('!!window.posted')
     body=p.evaluate('window.posted')

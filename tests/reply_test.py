@@ -915,7 +915,7 @@ with tempfile.TemporaryDirectory() as tmp:
         worker.current_acc_id='first'
         page.js.side_effect=[False,{'text':'收尾'},{'text':'收尾'}]
         rs.restore_thread(worker,context,threading.Event())
-        page.send.assert_called_once_with('Page.navigate',{'url':'https://muse.ai/thread/sample-1'})
+        page.send.assert_called_once_with('Page.navigate',{'url':'https://muse.ai/thread/sample-1'},timeout=8)
         assert 'https://muse.ai/thread/sample-1' in page.js.call_args.args[0]
         wrapped='你：\n历史对话（仅作上下文）\n旧的要求\n\n当前要求（优先）：收 尾'
         def matches(text,key='收尾',proof=''):
@@ -938,6 +938,43 @@ with tempfile.TemporaryDirectory() as tmp:
             try:rs.restore_thread(worker,context,threading.Event())
             except RuntimeError as e:assert '未发送' in str(e)
             else:raise AssertionError('unverified thread accepted')
+        # Replay a cold, delayed original page, a navigation failure, a
+        # changing history during hydration and a late socket connection.
+        relay=rs.ChatRelay('new')
+        notices=[]
+        relay.progress=lambda item:notices.append(item.info)
+        token=rs._chat_relay.set(relay)
+        try:
+            previous={'text':'收尾'}
+            event=threading.Event()
+            page.reset_mock()
+            page.send.side_effect=[{'result':{'errorText':'net::ERR_TIMED_OUT'}},{}]
+            page.js.side_effect=[False,None,'failed','loading',TimeoutError(),previous,previous,previous]
+            worker._wait_ws_ready.side_effect=[False,True]
+            with patch('time.monotonic',side_effect=[0,1,27,55,56,57]),patch.object(event,'wait'):
+                check,last=rs.restore_thread(worker,context,event)
+            assert last==previous and 'thread/sample-1' in check and page.send.call_count==2
+            assert len(notices)==2 and all(i['waiting'] and not i.get('not_sent') for i in notices)
+            worker._wait_ws_ready.side_effect=None
+            page.send.side_effect=None
+            page.js.side_effect=[False,previous,{'text':'变更'},previous,previous]
+            with patch.object(event,'wait'):
+                assert rs.restore_thread(worker,context,event)[1]==previous
+            page.js.side_effect=None
+            page.js.return_value={'text':'变更'}
+            with patch('time.monotonic',side_effect=[0,2,6]),patch.object(event,'wait'):
+                try:rs.restore_thread(worker,context,event)
+                except rs.ThreadNotVerified as e:assert '已变化' in str(e)
+                else:raise AssertionError('other message accepted')
+            page.js.return_value=False
+            with patch.object(event,'wait',side_effect=lambda _:event.set()):
+                assert rs.restore_thread(worker,context,event) is None
+            event.clear()
+            with patch.object(event,'wait',side_effect=lambda _:setattr(worker,'current_acc_id','other')):
+                try:rs.restore_thread(worker,context,event)
+                except rs.ThreadNotVerified as e:assert '账号' in str(e)
+                else:raise AssertionError('owner changed')
+        finally:rs._chat_relay.reset(token)
     check_thread_binding()
 
     def stop_and_receive(disconnect=False):

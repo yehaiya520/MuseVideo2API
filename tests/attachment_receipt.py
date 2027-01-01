@@ -64,6 +64,20 @@ def exercise(page, engine):
         assert batches==([len(order)] if text else [1]*len(order))
         assert page.evaluate('uploads')==[[Path(paths[i][0]).name,[97+i]] for i in order]
         assert page.evaluate('sent')==[[text.replace('\r\n','\n'),len(order)]]
+    # Recheck the exact route and bubble in the same tick as the click.
+    for changed in (False,True):
+        reset()
+        page.evaluate("document.querySelector('main').insertAdjacentHTML('afterbegin','<div data-message-author-role=user>old</div>')")
+        test="("+rs.LAST_USER+")"
+        binding=(test,page.evaluate(test))
+        assert binding[1]=={'text':'old'}
+        if changed:
+            page.evaluate("""document.querySelector('input').addEventListener('change',()=>{
+                document.querySelector('[data-message-author-role=user]').innerText='new'
+            })""")
+        try:rs.send_files(engine,'test',paths,lambda:False,binding)
+        except rs.AttachmentError as exc:assert changed and '会话' in str(exc)
+        assert page.evaluate('sent')==([] if changed else [['test',3]])
     # Native alert can precede the tray update or arrive after the last chip.
     for late in (False,True):
         reset()
@@ -130,6 +144,46 @@ def exercise(page, engine):
         except rs.AttachmentError:pass
         else:raise AssertionError('cancel ignored')
         assert page.evaluate("uploads.length===1 && sent.length===0")
+    finally:rs._chat_relay.reset(token)
+
+    # This is a fully intercepted fixture. Mount the original message only
+    # after the old 25-second cutoff, then use the normal 3-file send path.
+    target='https://muse.ai/thread/slow'
+    page.route('**/*',lambda route:route.fulfill(body=html,content_type='text/html; charset=utf-8'))
+    navigation=[]
+    def navigate(method,params,timeout=None):
+        assert method=='Page.navigate' and params=={'url':target}
+        navigation.append(params['url'])
+        page.goto(target)
+        return {}
+    engine.page=SimpleNamespace(js=lambda expr,timeout=None:page.evaluate(expr),send=navigate)
+    engine._set_input_files=attach
+    engine.current_acc_id='owner'
+    context=SimpleNamespace(owner='owner',previous_thread='slow',previous_send='',
+                            previous_proof=rs.thread_proof('slow','前一轮'))
+    notices=[]
+    relay=rs.ChatRelay('slow')
+    def progress(item):
+        assert not notices, 'unexpected additional wait'
+        notices.append(item.info)
+    relay.progress=progress
+    token=rs._chat_relay.set(relay)
+    clock=[0]
+    def advance(_):
+        clock[0]+=5
+        assert clock[0]<=35
+        if clock[0]==30:
+            page.evaluate("""document.querySelector('main').insertAdjacentHTML('afterbegin',
+                '<div data-message-author-role=user>前一轮</div>')""")
+    stop=SimpleNamespace(is_set=lambda:False,wait=advance)
+    try:
+        with patch.object(rs,'time',SimpleNamespace(monotonic=lambda:clock[0])):
+            binding=rs.restore_thread(engine,context,stop)
+        assert navigation==[target] and binding and len(notices)==1 and notices[0]['waiting']
+        assert page.evaluate('uploads.length===0 && sent.length===0')
+        batches.clear()
+        rs.send_files(engine,'第一行\n第二行',paths,stop.is_set,binding)
+        assert batches==[3] and page.evaluate('sent')==[['第一行\n第二行',3]]
     finally:rs._chat_relay.reset(token)
 
 

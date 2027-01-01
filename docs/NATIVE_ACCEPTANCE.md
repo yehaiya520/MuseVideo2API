@@ -37,3 +37,7 @@
 ## 聊天图片入库
 
 参见[聊天原图入库与预览五维验收](CHAT_IMAGE_LIBRARY.md)。
+
+## 原会话发送与实发回读
+
+参见[原会话核对、慢加载恢复和三原件实发五维验收](THREAD_SEND_VERIFICATION.md)。
