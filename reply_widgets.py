@@ -821,6 +821,63 @@ def task_extension(data,kind):
     raise ValueError('unknown task media')
 
 
+_library_lock=threading.Lock()
+
+
+def publish_chat_image(media_dir, account, thread, asset):
+    """Publish a verified chat original without moving the chat attachment."""
+    import hashlib
+    import os
+    import tempfile
+    if not account or not thread or thread=='new' or asset.get('poster') or asset.get('kind')!='image':
+        return
+    match=re.fullmatch(r'/studio-task-media/([a-f0-9]{40}\.(?:jpg|webp|png|gif|avif))',asset.get('url',''))
+    if not match:return
+    root=Path(media_dir)
+    source=root/'task-previews'/match[1]
+    index=source.parent/'published'
+    for folder in (source.parent,index):
+        if folder.is_symlink() or getattr(folder,'is_junction',lambda:False)():
+            raise OSError('Invalid preview directory')
+    if source.is_symlink() or not source.is_file():
+        raise OSError('Missing chat original')
+    size=source.stat().st_size
+    if not 0<size<=24*1024*1024 or size!=asset.get('bytes'):
+        raise ValueError('Invalid chat image length')
+    data=source.read_bytes()
+    if len(data)!=size or '.'+task_extension(data,'image')!=source.suffix:
+        raise ValueError('Invalid chat image format')
+    # Re-opening the same thread can assign a new blob URL and cache name.
+    # The receipt survives a library deletion, so replay cannot undo it.
+    identity=hashlib.sha256(json.dumps([account,thread]).encode())
+    identity.update(data)
+    digest=identity.hexdigest()
+    target=root/(digest[:32]+source.suffix)
+    receipt=index/digest
+    with _library_lock:
+        index.mkdir(exist_ok=True)
+        if receipt.exists():
+            return target if target.is_file() else None
+        if target.is_symlink():raise OSError('Invalid library path')
+        if target.exists():
+            if target.read_bytes()!=data:raise OSError('Library name collision')
+        else:
+            # The library scanner lists every regular file at the root.
+            # Stage below it so a partial write never appears as a work.
+            handle=tempfile.NamedTemporaryFile(dir=index,delete=False)
+            stage=Path(handle.name)
+            try:
+                with handle:
+                    if handle.write(data)!=size:raise OSError('Incomplete library image')
+                stamp=source.stat().st_mtime_ns
+                os.utime(stage,ns=(stamp,stamp))
+                os.replace(stage,target)
+            finally:
+                stage.unlink(missing_ok=True)
+        receipt.touch()
+        return target
+
+
 class TaskMedia:
     """Per-turn deduplication; keep payload bytes out of SSE and task JSON."""
     _prune_lock=threading.Lock()
@@ -830,6 +887,8 @@ class TaskMedia:
         self.sources={}
         self.reply_pending=False
         self.reply_sources=[]
+        self.published=set()
+        self.library_pending=False
         self.retry_after={}
         # Reserve a separate allowance for the final gallery. A long task's
         # intermediate frames must not consume the final delivery budget.
@@ -884,15 +943,29 @@ class TaskMedia:
             if self.attempts[key]<2:return
         self.transfer=None
 
-    def from_reply(self,engine,keys):
+    def from_reply(self,engine,keys,*,library_thread=None):
         self.reply_pending=False
         self.reply_sources=[]
+        self.library_pending=False
         if not keys or not keys[0]:return []
         try:
             items=engine.page.js(REPLY_IMAGES+'('+json.dumps(keys)+')',timeout=2)
             if isinstance(items,list) and items:
                 self.reply_sources=[item['src'] for item in items]
-                return self.read(engine,items,reply=True)
+                assets=self.read(engine,items,reply=True)
+                if library_thread:
+                    for item,asset in zip(items,assets):
+                        if not item.get('original') or asset.get('poster'):continue
+                        owner=engine.current_acc_id
+                        key=(owner,library_thread,asset['url'])
+                        if key in self.published:continue
+                        try:
+                            publish_chat_image(engine.cfg.media_dir,owner,library_thread,asset)
+                            self.published.add(key)
+                        except (OSError,ValueError):
+                            # Preserve the chat attachment and retry on the next inbox scan.
+                            self.library_pending=True
+                return assets
         except Exception:
             pass
         return []

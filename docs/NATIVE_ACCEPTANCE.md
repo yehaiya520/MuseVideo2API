@@ -33,3 +33,7 @@
 ## 原生附件发送
 
 参见[附件确认、原生多选、提示来源及五维验收](ATTACHMENT_RECEIPT.md)。
+
+## 聊天图片入库
+
+参见[聊天原图入库与预览五维验收](CHAT_IMAGE_LIBRARY.md)。

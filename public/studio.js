@@ -636,7 +636,7 @@ function toast(message){
    })
  }
  function restorePreview(list){
-   const candidates=[...list.filter(a=>a.kind==='video'),...list.filter(a=>a.kind==='image')];
+   const candidates=list;
    let index=0;
    function next(){
      if(index<candidates.length)return display(candidates[index++],next);
@@ -662,6 +662,9 @@ function toast(message){
    try{
      const list=await media();
      if(request!==recentRequest)return;
+     const followLatest=!delivered&&!busy&&selected&&selected.name===works[0]?.name&&
+       list.length&&list[0].name!==selected.name&&!works.some(a=>a.name===list[0].name)&&
+       el('View').querySelector('video')?.paused!==false;
      setWorks(list);
      // Do not let a late refresh steal focus from a newer selection or delivery.
      if(previewRevision!==revision)return;
@@ -672,7 +675,7 @@ function toast(message){
      }else if(selected&&selected===delivered&&!found){
        // A completed task may precede the library index by one refresh.
        works=[selected,...list];updateBrowse()
-     }else if(!found)restorePreview(list)
+     }else if(!found||followLatest)restorePreview(list)
    }catch(e){
      if(request!==recentRequest)return;
      if(jump)toast('刷新作品失败，请稍后重试');

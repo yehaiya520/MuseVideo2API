@@ -1856,15 +1856,16 @@
          if(change.task)applyTask(r,change.task);
          if(change.acks)applyAcks(r,change);
          applyMoods(r,change.moods);
-         if(!rejoined&&!('image_pending' in change)&&!change.layout&&!change.bubbles&&!change.assets&&!change.videos&&!change.video&&!change.widgets&&!(change.acks&&replyPlan(r).inline.size)){
+         if(!rejoined&&!('image_pending' in change)&&!('library_pending' in change)&&!change.layout&&!change.bubbles&&!change.assets&&!change.videos&&!change.video&&!change.widgets&&!(change.acks&&replyPlan(r).inline.size)){
            watch.revision=data.revision;
            redraw();await save(r);rememberInboxes();
            continuePolling();return
          }
          if('image_pending' in change)r.imagePending=change.image_pending;
+         if('library_pending' in change)libraryStatus(r,change.library_pending);
          if(change.assets){
            const primary=r.output&&r.nativeAssets?.findIndex(a=>a.url===r.output.url);
-           r.nativeAssets=taskAssets(change.assets);
+           acceptReplyAssets(r,change.assets);
            if(primary>=0&&r.nativeAssets[primary]?.kind===r.output?.kind)r.output=r.nativeAssets[primary];
            if(!r.output)r.output=r.nativeAssets.find(a=>a.kind==='image'&&!a.poster)
          }
@@ -1925,10 +1926,26 @@
    if(followChanged)drawFollowups(r);
    return followChanged
  }
+ function refreshWorks(){
+   window.mvRecent();
+   window.dispatchEvent(new Event('mv-chat-image'))
+ }
+ function libraryStatus(r,pending){
+   if(r.libraryPending&&!pending)refreshWorks();
+   r.libraryPending=pending
+ }
+ function acceptReplyAssets(r,items){
+   const assets=taskAssets(items);
+   const added=r.kind==='chat'&&assets.some(a=>a.kind==='image'&&!a.poster&&a.url&&
+     !r.nativeAssets?.some(old=>old.url===a.url&&!old.poster));
+   r.nativeAssets=assets;
+   if(added)refreshWorks()
+ }
  function applyTask(r,info){
    if(Array.isArray(info.history))r.nativeHistory=info.history;
    if('image_pending' in info)r.imagePending=info.image_pending;
-   if(Array.isArray(info.assets))r.nativeAssets=taskAssets(info.assets);
+   if('library_pending' in info)libraryStatus(r,info.library_pending);
+   if(Array.isArray(info.assets))acceptReplyAssets(r,info.assets);
    if(typeof info.reply==='string')r.mediaReply=info.reply;
    if(info.title){
      if(r.nativeTitle&&r.nativeTitle!==info.title){delete r.nativeSchedule;delete r.nativeState;delete r.nativeSteps;delete r.nativeGenerating;delete r.nativeSummary}
@@ -4094,6 +4111,7 @@
      body.append(node('div','mc-hint','工作台 · 正在接收 Muse 已返回的视频文件'));
    if(!mine&&r.imagePending)
      body.append(node('div','mc-hint','工作台 · 尚未取回全部原图，可在 Muse 原会话查看。'));
+   if(!mine&&r.libraryPending)body.append(node('div','mc-hint','工作台 · 原图已收到，暂未写入作品库。'));
    if(!mine&&r.localNotice)body.append(node('div','mc-hint','工作台 · '+r.localNotice));
    const asset=assets.length===1?assets[0]:null;
    if(r.output&&!mine&&r.attachments.some(a=>a.kind===r.output.kind)){

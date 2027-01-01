@@ -204,13 +204,18 @@ def test_chat_originals(page,adapter,tmp):
     def data(i):return base64.b64decode(expected[i].split(',')[1])
     def read(asset):return (Path(tmp)/'task-previews'/asset['url'].split('/')[-1]).read_bytes()
     media=rw.TaskMedia()
-    assert not media.from_reply(adapter,['第一轮'])
-    first=media.from_reply(adapter,['第二轮'])
+    adapter.current_acc_id='test-owner'
+    prior=set(Path(tmp).glob('*.png'))
+    assert not media.from_reply(adapter,['第一轮'],library_thread='verified')
+    assert set(Path(tmp).glob('*.png'))==prior
+    first=media.from_reply(adapter,['第二轮'],library_thread='verified')
+    assert [p.read_bytes() for p in set(Path(tmp).glob('*.png'))-prior]==[data(1)]
     assert media.reply_pending and len(first)==1 and read(first[0])==data(1)
     assert page.evaluate('clicks')==[1] and not page.locator('[role=dialog]').count()
     page.locator('main button').last.evaluate('b=>b.disabled=false')
     media.retry_after.clear()
-    both=media.from_reply(adapter,['第二轮'])
+    both=media.from_reply(adapter,['第二轮'],library_thread='verified')
+    assert {p.read_bytes() for p in set(Path(tmp).glob('*.png'))-prior}=={data(1),data(2)}
     assert not media.reply_pending and [read(f) for f in both]==[data(1),data(2)]
     assert media.from_reply(adapter,['第二轮'])==both and page.evaluate('clicks')==[1,2]
     src=page.locator('main img').last.evaluate('im=>im.src')

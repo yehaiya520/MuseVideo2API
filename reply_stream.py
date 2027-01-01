@@ -1251,12 +1251,14 @@ class Inbox:
             self.publish(dict(change,layout=self.videos.layout(snapshot,self.posted_ids)))
             change={}
         if snapshot.get('images') and snapshot['images']!=previous.get('images'):
-            images=turn.monitor.media.from_reply(turn.engine,self.keys)
+            images=turn.monitor.media.from_reply(turn.engine,self.keys,library_thread=self.thread)
             media=turn.monitor.media
             if images and images!=self.update.get('assets'):change['assets']=images
             if media.reply_pending!=self.update.get('image_pending',False) or images and 'assets' in change:
                 change['image_pending']=media.reply_pending
-            if not images or media.reply_pending or media.reply_sources!=snapshot['images']:
+            if images:
+                change['library_pending']=media.library_pending
+            if not images or media.reply_pending or media.library_pending or media.reply_sources!=snapshot['images']:
                 snapshot['images']=previous.get('images')
         if snapshot.get('widgets') and snapshot['widgets']!=previous.get('widgets'):
             items=collect(turn.engine,self.closed,'',self.keys)
@@ -2436,8 +2438,9 @@ def install(api):
             return
         limited=bool(turn.relay and (held or quota_notice(turn.out)))
         if not limited or native:
-            images=turn.monitor.media.from_reply(self,[turn.key,*turn.posted])
+            images=turn.monitor.media.from_reply(self,[turn.key,*turn.posted],library_thread=turn.thread_id if native else None)
             yield Activity(self,'正在核对消息与附件',closed=not native,image_pending=turn.monitor.media.reply_pending,
+                           **({'library_pending':True} if turn.monitor.media.library_pending else {}),
                            **({'assets':images} if images else {}))
         items = collect(self, stop_event, prompt, [turn.key,*turn.posted])
         stopped=lambda:stop_event is not None and stop_event.is_set()
@@ -2455,7 +2458,7 @@ def install(api):
                 # An attachment can mount between collection and this scan.
                 # Only acknowledge signatures whose payload is already present.
                 media=turn.monitor.media
-                if not images or media.reply_pending or media.reply_sources!=snapshot.get('images'):snapshot['images']=[]
+                if not images or media.reply_pending or media.library_pending or not turn.thread_id or media.reply_sources!=snapshot.get('images'):snapshot['images']=[]
                 if not any(w.get('kind')!='format' for w in items):snapshot['widgets']=[]
             if snapshot and snapshot['texts']:
                 full='\n\n'.join(snapshot['texts'])

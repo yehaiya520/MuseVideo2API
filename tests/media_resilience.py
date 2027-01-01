@@ -106,6 +106,48 @@ def many_previews(folder):
         assert not path.exists()
 
 
+def chat_library(folder):
+    source=folder/'task-previews'
+    source.mkdir()
+    data=(Path(__file__).resolve().parents[1]/'public'/'nailong.png').read_bytes()
+    path=source/('c'*40+'.png')
+    path.write_bytes(data)
+    asset=dict(url='/studio-task-media/'+path.name,bytes=len(data),kind='image')
+    def publish(item=asset,owner='a'):
+        return rw.publish_chat_image(folder,owner,'thread',item)
+    for invalid in [dict(asset,poster=True),dict(asset,kind='video'),dict(asset,url='../picture.png')]:
+        assert not publish(invalid)
+    with patch('os.replace',side_effect=OSError('disk')):
+        try:publish()
+        except OSError:pass
+        else:raise AssertionError('partial work')
+    assert list(folder.iterdir())==[source] and not list((source/'published').iterdir())
+    with ThreadPoolExecutor(8) as pool:
+        works=set(pool.map(lambda _:publish(),range(32)))
+    assert len(works)==1
+    work=works.pop()
+    assert work.read_bytes()==data and work.stat().st_mtime_ns==path.stat().st_mtime_ns
+    assert list(folder.glob('*.png'))==[work]
+    assert publish(owner='b')!=work
+    work.unlink()
+    assert publish() is None and not work.exists() and path.read_bytes()==data
+    # A step-only snapshot must not add its images. A late original may
+    # share the step's bytes and be published without re-fetching the step.
+    item=dict(kind='image',src='blob:sample',original=True)
+    page=Mock()
+    page.js.return_value=[item]
+    engine=SimpleNamespace(page=page,cfg=SimpleNamespace(media_dir=folder),current_acc_id='a')
+    media=rw.TaskMedia()
+    with patch.object(rw,'original_image',return_value=(b64encode(data).decode(),128,128)):
+        step=media.read(engine,[item])
+        assert len(list(folder.glob('*.png')))==1
+        with patch('os.replace',side_effect=OSError('disk')):
+            assert media.from_reply(engine,['key'],library_thread='late')==step
+            assert media.library_pending and not media.reply_pending
+        assert media.from_reply(engine,['key'],library_thread='late')==step
+        assert not media.library_pending and len(list(folder.glob('*.png')))==2
+
+
 def duplicate_upload(folder):
     chan=rs.Channel(threading.Event())
     upload=rs.FollowUp(id='same',text='follow',files=[dict(name='note.txt',data='data:text/plain;base64,'+b64encode(b'qa').decode())])
@@ -124,7 +166,7 @@ def duplicate_upload(folder):
 
 
 failures=[]
-for check in (same_source,truncated_ranges,partial_write,many_previews,duplicate_upload):
+for check in (same_source,truncated_ranges,partial_write,many_previews,chat_library,duplicate_upload):
     with TemporaryDirectory() as tmp:
         try:
             check(Path(tmp))

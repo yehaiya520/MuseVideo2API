@@ -1100,10 +1100,16 @@ async function delSelectedMedia(){
   }
 }
 
-async function loadMedia(){
-  closeMediaPreview();
+let mediaRequest=0;
+window.addEventListener('mv-chat-image',()=>{
+  if(tabName==='media')loadMedia(true)
+});
+async function loadMedia(background=false){
+  const request=++mediaRequest;
+  if(!background)closeMediaPreview();
   try{
     const d = await api('/admin/media');
+    if(request!==mediaRequest)return;
     const ms = d.media || [];
     _allMedia = ms;
     const validNames = new Set(ms.map(m => m.name));
@@ -1113,7 +1119,7 @@ async function loadMedia(){
     $('mediaCount').textContent = ms.length;
     $('sMedia').textContent = ms.length;
     renderMedia();
-  }catch(e){ $('mediaGrid').innerHTML = `<div class="empty">加载失败：${esc(e.message)}</div>`; }
+  }catch(e){ if(background||request!==mediaRequest)return; $('mediaGrid').innerHTML = `<div class="empty">加载失败：${esc(e.message)}</div>`; }
 }
 let generationQueueLoaded = false;
 function renderGenerationQueue(settings, config) {
