@@ -1,5 +1,6 @@
 """Muse clarification cards, with local mock responses and no upstream traffic."""
 import json
+import os
 from pathlib import Path
 import sys
 from urllib.parse import urlsplit
@@ -9,6 +10,9 @@ from playwright.sync_api import sync_playwright
 
 def run(root, capture=None):
     labels=['拍60秒分段短剧，批准拼接','压成30秒单条，不拼接']
+    stress=os.getenv('MV_TEST_STRESS')=='1'
+    if stress:
+        labels=['同名','同名','长选项'*110,*[f'选择 {i}' for i in range(18)],*labels]
     question='开拍前只确认一件事。四个场景从白天到黑夜，要保留完整对白，还是压成一条？'
     posts,errors,uploads=[],[],[]
     envelopes=[]
@@ -31,6 +35,7 @@ def run(root, capture=None):
             delta={'content':'已选暖色，保留原来的两张图。'}
             if len(posts)==1:
                 group=dict(kind='choices',options=labels)
+                if stress:group['disabled']=[True]+[False]*(len(labels)-1)
                 delta={'content':question,'mv_widgets':[group,group]}
             body='data: '+json.dumps({'choices':[{'delta':delta}]})+'\n\ndata: [DONE]\n\n'
             return r.fulfill(body=body,content_type='text/event-stream')
@@ -59,6 +64,8 @@ def run(root, capture=None):
         send('请先用文字给这两张图编一段短剧')
         card=p.locator('.mc-choices').first
         assert card.locator('button').all_text_contents()==labels
+        if stress:
+            assert card.locator('button').first.is_disabled() and card.locator('button').nth(1).is_enabled()
         initial=uploads[0]
         assert len(initial)==2 and initial[0]!=initial[1]
         send('无关的话题')
@@ -72,12 +79,12 @@ def run(root, capture=None):
         assert p.input_value('.mc textarea')=='另一个草稿' and p.locator('.mc-strip>div').count()==1
         assert len(posts)==3 and uploads[-1]==initial
         assert envelopes[-1]['detached'] and envelopes[-1]['choice_reply']
-        assert posts[-1][-1]['content']==labels[1]
+        assert posts[-1][-1]['content']==labels[-1]
         assert question in posts[-1][-2]['content'] and '无关的话题' not in str(posts[-1])
-        assert p.locator('.mc-row.mine').last.locator('.mc-text').inner_text()==labels[1]
+        assert p.locator('.mc-row.mine').last.locator('.mc-text').inner_text()==labels[-1]
         assert p.locator('.mc-row.mine').last.locator('img').count()==0
-        assert card.locator('button:disabled').count()==2
-        other.locator('.mc-choices button').first.click()
+        assert card.locator('button:disabled').count()==len(labels)
+        other.locator('.mc-choices button').nth(1).click()
         other.get_by_text('问题状态已更新',exact=False).wait_for()
         assert len(posts)==3
         other.close()
@@ -97,11 +104,11 @@ def run(root, capture=None):
         assert len(posts)==4 and uploads[-1]==initial
         assert not envelopes[-1]['detached'] and envelopes[-1]['choice_reply']
         assert posts[-1][-1]['content']=='暖色'
-        assert labels[1] in posts[-1][-3]['content'] and '另一个草稿' not in str(posts[-1])
+        assert labels[-1] in posts[-1][-3]['content'] and '另一个草稿' not in str(posts[-1])
         assert '无关的话题' not in str(posts[-1])
         p.reload()
         p.wait_for_selector('.mc [data-act=send]:enabled')
-        assert p.locator('.mc-choices [aria-pressed=true]:disabled').all_text_contents()==[labels[1],'暖色']
+        assert p.locator('.mc-choices [aria-pressed=true]:disabled').all_text_contents()==[labels[-1],'暖色']
         assert len(posts)==4 and not errors,(len(posts),errors)
         print('PASS nested choices, ordered media, draft isolation, stale tab, reload, keyboard and double click')
         b.close()

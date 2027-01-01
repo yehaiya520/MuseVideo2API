@@ -1035,6 +1035,7 @@ def message_moods(snapshot,posted_ids):
 class InboxRequest(BaseModel):
     token: str = Field(min_length=24,max_length=64)
     revision: int = Field(ge=0)
+    client: str = Field(default='',pattern=r'^[a-zA-Z0-9_-]{0,64}$')
     close: bool = False
 
 
@@ -1116,7 +1117,7 @@ def remember_delivery(media,request,videos,thread='',**fields):
     tmp=path.with_suffix('.'+secrets.token_hex(8)+'.tmp')
     try:
         with tmp.open('x',encoding='utf8') as file:
-            json.dump(dict(videos=videos,thread=thread,**fields),file)
+            json.dump(dict(videos=videos,thread=thread,**fields),file,ensure_ascii=False,separators=(",",":"))
         tmp.replace(path)
     finally:
         tmp.unlink(missing_ok=True)
@@ -1125,7 +1126,7 @@ def remember_delivery(media,request,videos,thread='',**fields):
 def read_delivery(media,request):
     path=receipt_path(media,request)
     try:
-        if path.resolve()!=path or path.stat().st_size>4_000_000:return {}
+        if path.resolve()!=path or path.stat().st_size>32*1024*1024:return {}
         data=json.loads(path.read_text(encoding='utf8'))
         for video in data['videos']:
             name=video['filename']
@@ -1191,11 +1192,20 @@ class Inbox:
         self.active=time.monotonic()
         self.closed=threading.Event()
         self.lock=threading.Lock()
+        self.readers={}
 
     def read(self,request):
-        if request.close:self.closed.set()
+        # A tab can change accounts without closing another tab's shared
+        # native reader. Use the same liveness lease as listen(), never a
+        # deadline for a reply. Old clients share the unnamed lease.
         with self.lock:
             self.active=time.monotonic()
+            self.readers={k:v for k,v in self.readers.items() if self.active-v<=240}
+            if request.close:
+                self.readers.pop(request.client,None)
+                if not self.readers:self.closed.set()
+            elif not self.closed.is_set():
+                self.readers[request.client]=self.active
             return dict(account=self.account,thread=self.thread,online=not self.closed.is_set() and time.monotonic()-self.verified_at<12,
                         **({'moved':self.moved} if self.moved else {}),
                         revision=self.revision,closed=self.closed.is_set(),
@@ -1255,7 +1265,8 @@ class Inbox:
                 change.update(thread=self.thread,proof=snapshot['proof'])
         # Make text, formatting and interactive choices available before
         # waiting on a separate image viewer, file download or movie.
-        if change.get('bubbles') and (snapshot.get('images') or snapshot.get('widgets') or snapshot.get('videoKeys')):
+        text_changed='bubbles' in change
+        if text_changed and (snapshot.get('images') or snapshot.get('widgets') or snapshot.get('videoKeys')):
             self.publish(dict(change,layout=self.videos.layout(snapshot,self.posted_ids)))
             change={}
         if snapshot.get('images') and snapshot['images']!=previous.get('images'):
@@ -1282,7 +1293,10 @@ class Inbox:
             self.layout=layout
         now=time.monotonic()
         task=turn.monitor.last
-        due=now>=self.next_task and task.get('task_state') in ('进行中','In progress')
+        # Long finished tasks can still have unread detail panes. Continue on
+        # the same matched task after the bounded foreground read yields.
+        due=now>=self.next_task and (task.get('task_state') in ('进行中','In progress')
+                                     or getattr(turn.monitor,'pending',False))
         if (change or due) and task.get('title'):
             self.next_task=now+6
             # A separate reply may finish the task after the chat stream ends.
@@ -1295,8 +1309,7 @@ class Inbox:
             finally:
                 turn.monitor.finish(False)
         self.snapshot=snapshot
-        if change and self.delivery and not self.restored and (self.files or self.detached or (self.layout or {}).get("controls") or (self.layout or {}).get('cards')
-                                         or markdown_refs(snapshot,self.account,self.thread)):
+        if (change or text_changed) and self.delivery and not self.restored:
             self.checkpoint()
         self.publish(change)
 
@@ -1333,8 +1346,19 @@ class Inbox:
             except Exception:
                 # A temporary page read failure must not end a live subscription.
                 interval=min(15,max(1,interval*2))
-            # Retry a lost page without treating an unusually long fetch as a failure.
-            if time.monotonic()-self.verified_at>35 and interval>=1:break
+            # Restored readers can reopen from a verified cursor. The original
+            # page may be the only anchor for a file-only send or a pending
+            # task. Keep retrying it through a long outage while subscribed.
+            if (self.restored or idle) and time.monotonic()-self.verified_at>35 and interval>=1:break
+
+
+def after_previous(key,binding):
+    """Never accept the already visible previous message as a new send."""
+    if not isinstance(binding,tuple):return key
+    last=binding[1]
+    mid=last.get('messageId') if isinstance(last,dict) else None
+    if not mid:return key
+    return dict(key if isinstance(key,dict) else {'text':key},previousId=mid)
 
 
 def native_events(turn,prompt,stop):
@@ -1342,6 +1366,7 @@ def native_events(turn,prompt,stop):
     phase. A quiet interval transfers the page to the passive reader."""
     turn._poll_chat()
     turn._send(prompt)
+    turn.key=after_previous(turn.key,getattr(turn,'binding',None))
     steady=None
     previous=None
     reminder=time.monotonic()+60
@@ -1349,6 +1374,7 @@ def native_events(turn,prompt,stop):
     snapshot=None
     structure=None
     posted=0
+    binding=None
     turn.channel.native_live=True
     while not stop.wait(.12):
         if turn.channel.cancelled is True:return
@@ -1367,7 +1393,7 @@ def native_events(turn,prompt,stop):
         # while Muse mounts the upload or adds a transcript. For captionless
         # uploads publish only the snapshot scoped to the ordered sends.
         sends=[turn.key,*(turn.posted if isinstance(turn.posted,list) else ())]
-        scoped=any(isinstance(k,dict) and 'attachment' in k for k in sends)
+        scoped=any(isinstance(k,dict) and ('attachment' in k or 'previousId' in k) for k in sends)
         # Once anchored, never feed a global tail back into Turn.update.
         # It may lag the DOM, omit formatting or refer to another bubble.
         if scoped or structure is not None or current==turn.base:
@@ -1395,9 +1421,14 @@ def native_events(turn,prompt,stop):
             if snapshot and turn.thread_id and snapshot.get('thread',turn.thread_id)!=turn.thread_id:
                 snapshot=None
             if snapshot is not None:
-                if snapshot.get('thread') and not turn.thread_id:
+                if snapshot.get('thread'):
                     turn.thread_id=snapshot['thread']
-                    yield Activity(turn.engine,thread=turn.thread_id)
+                    # Save the verified binding before the last stream packet.
+                    # Follow-ups can change the proof on this same thread.
+                    proof=snapshot.get('proof')
+                    if binding is None or proof and binding!=(turn.thread_id,proof):
+                        binding=(turn.thread_id,proof)
+                        yield Activity(turn.engine,thread=turn.thread_id,**({'proof':proof} if proof else {}))
                 # TURN_USERS has verified the entire sequence, including
                 # edits/follow-ups. Do not wait for the global poll's last
                 # text/count to agree or for the task to finish.
@@ -1561,8 +1592,7 @@ def chat_scheduler(api, inboxes=None):
                         if delivery_id and listener.account==aid and listener.thread:
                             listener.delivery=LateReceipt(account=aid,delivery_id=delivery_id)
                             listener.files=files
-                            if (files or (listener.layout or {}).get("controls") or (listener.layout or {}).get('cards') or stop.is_set() and listener.snapshot
-                                    or markdown_refs(listener.snapshot,aid,listener.thread)):
+                            if files or listener.snapshot or listener.turn.monitor.last.get('task_state'):
                                 listener.checkpoint()
                         with inbox_lock:
                             for other in inboxes.values():
@@ -1868,9 +1898,14 @@ LAST_USER = (r"""(()=>{
  const file=files.at(-1);
  const gap=__USER_GAPS__([...users,...files]).at(-1);
  if(gap&&(!last||(last.compareDocumentPosition(gap)&4))&&(!file||(file.compareDocumentPosition(gap)&4)))return null;
- if(file&&file===last)return {file:true,text:last.innerText};
- if(file&&(!last||(last.compareDocumentPosition(file)&4)))return {file:true};
- return last?{text:last.innerText}:null
+ const identify=(el,info)=>{
+   const id=el.closest('[data-message-id]')?.dataset.messageId;
+   if(id)info.messageId=id;
+   return info
+ };
+ if(file&&file===last)return identify(file,{file:true,text:last.innerText});
+ if(file&&(!last||(last.compareDocumentPosition(file)&4)))return identify(file,{file:true});
+ return last?identify(last,{text:last.innerText}):null
 })()""".replace('__SELECTORS__',USER_SELECTORS).replace('__FILES__',FILE_GROUPS).replace('__USER_GAPS__',USER_GAPS))
 
 
@@ -2254,7 +2289,7 @@ def install_connections(api,inboxes):
     @api.app.post('/studio-chat/connect',include_in_schema=False)
     def connect(body:ConnectRequest,_=Depends(api.auth)):
         if (body.thread=='new' or len(body.keys)!=len(body.posted)+1 or
-                any(not k or len(k)>512 for k in body.keys) or
+                any(not k or len(k)>65536 for k in body.keys) or
                 any(not re.fullmatch(r'[\w-]{1,80}',mid) for mid in body.posted)):
             raise HTTPException(400,'无法核对原会话。')
         listener=obtain(body)
@@ -2397,6 +2432,7 @@ def install(api):
             native=bool(turn.relay and getattr(turn.relay.original,'listen',False) and turn.channel)
             turn.native_mode=native
             if native:
+                turn.monitor.incremental=True
                 if getattr(turn.relay.original,'previous_thread','') and turn.relay.original.owner==self.current_acc_id:
                     yield Activity(self,'正在核对原 Muse 会话')
                 try:

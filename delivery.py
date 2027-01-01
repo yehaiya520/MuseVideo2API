@@ -39,10 +39,12 @@ FILE_GROUPS = r"""[...document.querySelectorAll('[class~="group/msg"]')].flatMap
 # breaks. Only compare complete paragraph boundaries, never substrings.
 CAPTION_MATCH = r"""((body,key)=>{
  const parts=body.split(/\n(?:[ \t]*\n)+/);
- let suffix='';
+ let remaining=key.length;
  for(let i=parts.length-1;i>=0;i--){
-   suffix=(parts[i].replace(/\s+/g,'')+suffix).slice(0,512);
-   if(suffix===key)return true;
+   const part=parts[i].replace(/[\s\u001c-\u001f\u0085]+/g,'');
+   remaining-=part.length;
+   if(remaining<0||!key.startsWith(part,remaining))return false;
+   if(!remaining)return true;
  }
  return false
 })"""
@@ -81,9 +83,13 @@ RECEIPTS = r"""(function(keys){
  let from=users.length;
  const results=[];
  for(let i=keys.length-1;i>=0;i--){
-   const key=keys[i];
+   const previousId=keys[i]?.previousId;
+   const key=keys[i]?.text??keys[i];
    let index=from-1;
    for(;index>=0;index--){
+     if(previousId&&users[index].closest('[data-message-id]')?.dataset.messageId===previousId){
+       index=-1;break
+     }
      if(gaps.includes(users[index]))continue;
      // Muse includes a screen-reader author line ("你：\n\n") in innerText.
      // Check the literal form too, since a user may type that same prefix.
@@ -97,7 +103,7 @@ RECEIPTS = r"""(function(keys){
        continue
      }
      const raw=users[index].innerText||'';
-     const matches=text=>text.replace(/\s+/g,'').slice(0,512)===key;
+     const matches=text=>text.replace(/[\s\u001c-\u001f\u0085]+/g,'')===key;
      if(matches(raw)||matches(raw.replace(/^\s*(?:你|您|You)\s*[:：][ \t]*\n+/i,'')))break
    }
    if(index<0){results.unshift({current:false});continue}
@@ -128,7 +134,9 @@ RECEIPTS = r"""(function(keys){
 
 
 def message_key(text):
-    return ''.join(text.split())[:512]
+    # Match JS whitespace + Python-only Unicode separators, without losing
+    # astral characters or accepting two messages with the same prefix.
+    return re.sub(r'[\s\ufeff]+','',text)
 
 
 def read_receipts(page, keys):

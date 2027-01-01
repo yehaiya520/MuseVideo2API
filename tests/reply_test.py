@@ -688,7 +688,7 @@ with tempfile.TemporaryDirectory() as tmp:
         assert receipt['later'] and receipt['reply']=='第一条' and 'question' not in receipt
         page.locator('[data-message-item]').evaluate("""e=>e.innerHTML='<div data-message-author-role="user">新消息</div>'""")
         assert page.evaluate(rs.REPLY_SNAPSHOT+'(["已发送","新消息"])')['texts']==['第一条','后续回复']
-        assert page.evaluate(rs.LAST_USER)=={'text':'新消息'}
+        assert page.evaluate(rs.LAST_USER)=={'messageId':'placeholder','text':'新消息'}
         page.locator('[data-message-item]').evaluate("e=>e.setAttribute('aria-hidden','true')")
         assert page.evaluate(rs.LAST_USER)=={'text':'已发送'}
         browser.close()

@@ -8,7 +8,7 @@ from playwright.sync_api import sync_playwright
 
 
 def run(root):
-    failures, posts, checks = [], [], []
+    failures, posts, checks, polls = [], [], [], []
     with tempfile.TemporaryDirectory() as tmp:
         video=synth(Path(tmp)/'clip.mp4',size='160x160',seconds=1).read_bytes()
     def serve(r):
@@ -19,6 +19,10 @@ def run(root):
         if path=='/v1/media/clip.mp4':return r.fulfill(content_type='video/mp4',body=video)
         if path=='/studio-chat/recovered':
             body=r.request.post_data_json
+            if body['thread']=='corrected':
+                verified=body['delivery_id'].startswith('5')
+                return r.fulfill(json=dict(thread='corrected',proof=('a' if verified else 'b')*64,
+                    bubbles=['定稿' if verified else '错误会话'],layout=dict(styles=[[]],order=[['text',0]])))
             if body['thread']=='archive':
                 owner='other' if body['delivery_id'].startswith('4') else 'demo'
                 ref={'account':owner,'thread':'archive','card':'hatch-chat-file-card-'+b'brief.md'.hex()}
@@ -39,8 +43,16 @@ def run(root):
             checks.append(body)
             if len(checks)==1:return r.fulfill(json=dict(thread='wrong',inbox='z'*32))
             return r.fulfill(json=dict(thread='original',inbox='a'*32))
+        if path in ('/studio-chat/connect','/studio-chat/main'):
+            # The verified non-interrupted row may reopen its passive reader.
+            assert r.request.post_data_json['account']=='demo'
+            return r.fulfill(json={})
         if path=='/studio-chat/inbox':
             assert r.request.post_data_json['token']=='a'*32
+            polls.append(r.request.post_data_json)
+            # No reconnect key is available for this legacy thread. Retry
+            # the same verified reader even after several network errors.
+            if len(polls)<=4:return r.fulfill(status=503,json=dict(detail='临时断网'))
             return r.fulfill(json=dict(account='demo',revision=1,changes=dict(
                 bubbles=['处理中','成片已附上','附注'],layout=dict(styles=[[],[],[]],order=[['text',0],['text',1],['video',0],['text',2]]),
                 videos=[dict(filename='clip.mp4',url='/v1/media/clip.mp4',bytes=len(video))],
@@ -94,6 +106,8 @@ def run(root):
         p.reload()
         p.locator('.mc-task[data-state="接收已断开"]').filter(has_text='制作片段').wait_for(state='attached')
         p.locator('.mc-row:last-child video').wait_for(state='attached',timeout=8500)
+        assert len(polls)>=5 and all(q['revision']==0 for q in polls[:5])
+        assert len({q['client'] for q in polls[:5]})==1
         for _ in range(2):
             p.locator('.mc-task[data-state="已屏蔽"]').wait_for(state='attached')
             row=p.locator('.mc-row:last-child')
@@ -113,6 +127,11 @@ def run(root):
             file:new File(['RIFF'],'声音.wav',{type:'audio/wav'})}],answer:'请补传\\n\\n收到\\n\\n完成'};
           store.put({...file,time:101,deliveryId:'11111111-1111-1111-1111-111111111111'});
           store.put({...file,time:102,deliveryId:'22222222-2222-2222-2222-222222222222'});
+          for(const digit of ['5','6']){
+            store.put({...shared,time:110+Number(digit),deliveryId:digit.repeat(8)+'-1111-1111-1111-111111111111',
+              thread:{account:'demo',id:'corrected',proof:'a'.repeat(64)},prompt:'核对',attachments:[],
+              streamLost:true,answer:'草稿'})
+          }
           for(const digit of ['3','4']){
             store.put({...shared,time:110+Number(digit),deliveryId:digit.repeat(8)+'-1111-1111-1111-111111111111',
               thread:{account:'demo',id:'archive',proof:'verified'},prompt:'归档',attachments:[],
@@ -143,6 +162,8 @@ def run(root):
               const result=await Promise.all([113,114].map(k=>new Promise(ok=>{const req=store.get(k);req.onsuccess=()=>ok(req.result)})));
               db.close();return result
             }""")
+            p.locator('#turn-115-0 .mc-text').filter(has_text='定稿').wait_for(state='attached')
+            assert p.locator('#turn-116-0 .mc-text').all_inner_texts()==['草稿']
             assert stored[0]['nativeState']=='已完成' and len(stored[0]['nativeSteps'])==2
             assert stored[0]['nativeSteps'][-1]['body']=='原件已交付'
             assert stored[1]['nativeState']=='进行中' and len(stored[1]['nativeSteps'])==1

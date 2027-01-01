@@ -1,17 +1,21 @@
 """Dense task histories and server-only inbox entries, with deterministic late polls."""
 from pathlib import Path
 from urllib.parse import urlsplit
+import os
 import time
 from playwright.sync_api import sync_playwright
 
 root = Path(__file__).resolve().parents[1]
 now = time.time()
 errors = []
+stress = os.getenv('MV_TEST_STRESS')=='1'
+steps = 720 if stress else 240
+local = 3000 if stress else 1000
 tasks = [
     dict(id=str(i), prompt=f'任务 {i}', kind='image', account=f'owner{i}',
          created_at=now-i, status='completed',
-         mv_activity=dict(steps=[f'步骤 {j}' for j in range(240)],
-                          details=[dict(index=j,label=f'步骤 {j}',body=f'报告 {i}/{j}') for j in range(0,240,12)]))
+         mv_activity=dict(steps=[f'步骤 {j}' for j in range(steps)],
+                          details=[dict(index=j,label=f'步骤 {j}',body=f'报告 {i}/{j}') for j in range(0,steps,12)]))
     for i in range(200)
 ]
 tasks[0]['result'] = dict(url='/v1/media/current.png')
@@ -53,7 +57,7 @@ with sync_playwright() as pw:
         times.sort((a,b)=>a-b);
         return {p50:times[16],p95:times[30],preserved:first===document.querySelector('.mc-task')}
     }""")
-    print('200 tasks x 240 steps, unchanged redraw (ms)',metrics,flush=True)
+    print(f'200 tasks x {steps} steps, unchanged redraw (ms)',metrics,flush=True)
     assert metrics['preserved']
     def tab(n):
         p.locator('.mc-rail button').nth(n).click()
@@ -113,17 +117,17 @@ with sync_playwright() as pw:
     assert p.evaluate('window.polls')==22
     assert not errors, errors
     # The persisted rows must be operable even when server tasks are present.
-    p.evaluate("""async()=>{
+    p.evaluate("""async local=>{
         const db=await new Promise(ok=>{const q=indexedDB.open('mv-main-conversation');q.onsuccess=()=>ok(q.result)});
         const tx=db.transaction('turns','readwrite'),store=tx.objectStore('turns'),when=Date.now();
-        for(let i=0;i<1000;i++)store.put({time:when-i,kind:'chat',account:'local'+i%10,prompt:'问 '+i,answer:'答 '+i,attachments:[]});
+        for(let i=0;i<local;i++)store.put({time:when-i,kind:'chat',account:'local'+i%10,prompt:'问 '+i,answer:'答 '+i,attachments:[]});
         await new Promise(ok=>tx.oncomplete=ok);db.close()
-    }""")
+    }""",local)
     t=time.monotonic()
     p.reload()
-    p.wait_for_function("document.querySelectorAll('.mc-task').length===1200",timeout=20000)
-    p.locator('.mc-task').filter(has_text='问 999').first.click()
-    assert '答 999' in p.inner_text('.mc-summary')
-    print('1000 local turns + 200 remote tasks, reload and open ms', round(1000*(time.monotonic()-t)))
+    p.wait_for_function("document.querySelectorAll('.mc-task').length==="+str(local+200),timeout=20000)
+    p.locator('.mc-task').filter(has_text=f'问 {local-1}').first.click()
+    assert f'答 {local-1}' in p.inner_text('.mc-summary')
+    print(f'{local} local turns + 200 remote tasks, reload and open ms', round(1000*(time.monotonic()-t)))
     assert not errors,errors
     b.close()

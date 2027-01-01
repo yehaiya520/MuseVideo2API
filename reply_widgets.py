@@ -44,8 +44,9 @@ TURN_USERS = r"""(keys=>{
    .sort((a,b)=>a===b?0:(a.compareDocumentPosition(b)&4)?-1:1).slice(-keys.length);
  if(users.length!==keys.length||!users.every((e,i)=>{
    if(gaps.includes(e))return false;
+   if(keys[i]?.previousId&&e.closest('[data-message-id]')?.dataset.messageId===keys[i].previousId)return false;
    if(keys[i]?.attachment!=null)return groups[keys[i].attachment]===e;
-   const s=e.innerText||'',matches=t=>t.replace(/\s+/g,'').slice(0,512)===keys[i];
+   const s=e.innerText||'',matches=t=>t.replace(/[\s\u001c-\u001f\u0085]+/g,'')===(keys[i]?.text??keys[i]);
    const plain=s.replace(/^\s*(?:你|您|You)\s*[:：][ \t]*\n+/i,'');
    if(keys[i]?.caption)return __CAPTION__(plain,keys[i].caption);
    return matches(s)||matches(plain)
@@ -111,7 +112,7 @@ for(const [index,el] of parts.entries()){
     if(bold.length)result.push({kind:'format',bold:bold.slice(0,60)});
   }
 }
-return result.slice(0,24)
+return result
 })()"""
 
 OPEN = '(async()=>{' + SCAN + r"""
@@ -380,7 +381,6 @@ def collect(engine, stop_event, prompt='', keys=None):
         return []
     result=[]
     limit=20*1024*1024
-    count=0
     indices={'audio':0,'space':0}
     for item in items if isinstance(items,list) else []:
         if stopped():
@@ -391,7 +391,6 @@ def collect(engine, stop_event, prompt='', keys=None):
         if kind in ('choices','format','notice'):
             result.append(item)
         elif kind in indices or kind in ('markdown','document'):
-            count+=1
             if kind in indices:
                 item['index']=indices[kind]
                 indices[kind]+=1
@@ -399,7 +398,7 @@ def collect(engine, stop_event, prompt='', keys=None):
             if kind=='markdown' and item.get('thread') and getattr(engine,'current_acc_id',None):
                 origin=dict(account=engine.current_acc_id,thread=item['thread'],card=item.get('cardId'))
             try:
-                if count>6 or limit<=0:
+                if limit<=0:
                     raise ValueError('turn limit')
                 part=fetch_item(engine,item,limit,stopped,keys)
                 if origin:part['origin']=origin
@@ -407,7 +406,7 @@ def collect(engine, stop_event, prompt='', keys=None):
                 result.append(part)
             except Exception:
                 label=item.get('name') or {'audio':'语音','space':'空间'}.get(kind,'文件')
-                if origin and origin['card'] and count<=6:
+                if origin and origin['card']:
                     # A slow download must not suppress the verified file card.
                     # Its editor can still read the source on demand.
                     result.append(dict(kind='markdown',name=label,origin=origin))
@@ -476,7 +475,7 @@ STATUS = r"""((prompt,started,open,title,seen,canOpen,reading)=>{
    const clean=s=>s.replace(/[\u2066-\u2069\u200e\u200f]/g,'').trim();
    const key=s=>compact(clean(s)).replace(/^(?:(?:正在运行|已完成|Running|Completed)[：:])+/gi,'');
    let lastGroup;
-   for(const b of buttons.slice(0,240)){
+   for(const b of buttons){
      if(pane?.contains(b))continue;
      const label=clean(b.innerText);
      if(!label)continue;
@@ -577,10 +576,9 @@ STATUS = r"""((prompt,started,open,title,seen,canOpen,reading)=>{
          const original=kind==='image'&&!poster&&!!box&&(box.dataset.pelClick==='chat_media_click'||
            box.matches('button.hatch-chat-groupable-bubble')&&/^(打开.{0,8}图|open .{0,20}image)/i.test(box.ariaLabel||''));
          media.push({kind,src,poster,original,name:(el.alt||'').slice(0,160)});
-         if(media.length>=24)break
        }
        if(body||media.length||documents.length||summary){
-         out.detail={index,label,body:body.slice(0,32000)};
+         out.detail={index,label,body};
          if(heading&&heading!==label&&heading.length<=540)out.detail.heading=heading;
          if(media.length)out.detail._media=media;
          if(documents.length)out.detail.documents=documents;
@@ -1181,8 +1179,7 @@ class Monitor:
                         self.history.append({k:self.last[k] for k in ('title','description','steps','details') if k in self.last})
                         # A supplement can create a new, linked native task. Keep the earlier
                         # steps for this turn, without sending them back to Muse.
-                        self.history=self.history[-8:]
-                        info['history']=self.history
+                        info['history']=self.history.copy()
                         info['reset']=True
                     self.details.clear()
                     self.media.reading=None
@@ -1223,11 +1220,7 @@ class Monitor:
                 if prev and prev.get('documents') and not detail.get('documents'):
                     detail['documents']=prev['documents']
                 if detail.get('body') or detail.get('assets') or detail.get('documents'):
-                    # Bound repeated SSE snapshots on large, verbose tasks.
-                    used=sum(len(d.get('body','')) for i,d in self.details.items() if i!=index)
-                    # Reserve space for late tool failures on very long timelines.
-                    limit=272000 if re.search('失败|未通过|被拒|拦截|error|fail|reject|blocked',detail['label'],re.I) else 240000
-                    detail['body']=detail.get('body','')[:max(0,limit-used)]
+                    detail.setdefault('body','')
                     self.details[index]=detail
                     info['details']=list(self.details.values())
             reset=info.pop('reset',False)
@@ -1242,6 +1235,12 @@ class Monitor:
             if reset:
                 fresh.update(steps=[],details=[],generating={},description=info.get('description',''))
             self.last.update(fresh)
+            # Chat applies details by index and label. Only send the changed
+            # pane while the timeline is stable. Realignment, final reads and
+            # non-chat consumers still receive a complete snapshot.
+            if (getattr(self,'incremental',False) and not final and detail and
+                    'steps' not in fresh and 'details' in fresh):
+                fresh['details']=[detail]
             if self.open and not final:
                 if 'steps' in fresh or 'details' in fresh:
                     self.last_change=now

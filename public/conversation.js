@@ -1703,7 +1703,7 @@
    const r=boundTurns().find(t=>!inboxes.has(t.time)&&!(nextAttempt.get(t)>Date.now()));
    if(!r)return;
    const follow=(r.followups||[]).filter(f=>f.account===r.account&&['sent','posted'].includes(f.state));
-   const keys=[r.instruction??r.prompt,...follow.map(f=>f.text)].map(t=>Array.from((t||'').replace(/\s+/g,'')).slice(0,512).join(''));
+   const keys=[r.instruction??r.prompt,...follow.map(f=>f.text)].map(t=>(t||'').replace(/[\s\u001c-\u001f\u0085]+/g,''));
    if(keys.some(k=>!k)){nextAttempt.set(r,Date.now()+30000);return}
    connecting=r;
    showOwner(r.account,'正在连接');
@@ -1724,7 +1724,7 @@
  setInterval(()=>{reconnect();ensureMain();if(loaded&&!busy&&chosen)health()},1500);
  window.addEventListener('online',()=>{mainRetry=0;for(const r of boundTurns())nextAttempt.delete(r);reconnect();ensureMain()});
  window.addEventListener('offline',()=>showOwner(liveOwner,'网络已断开'));
- const inboxes=new Map(),subscriptions='mv.chat.inboxes';
+ const inboxes=new Map(),subscriptions='mv.chat.inboxes',inboxClient=crypto.randomUUID();
  function rememberInboxes(){
    try{sessionStorage.setItem(subscriptions,JSON.stringify([...inboxes].map(([time,w])=>[time,w.token,w.revision])))}catch{}
  }
@@ -1732,7 +1732,7 @@
    const watch=inboxes.get(time);
    if(!watch)return;
    clearTimeout(watch.timer);inboxes.delete(time);rememberInboxes();
-   if(close)request('/studio-chat/inbox',{method:'POST',body:JSON.stringify({token:watch.token,revision:watch.revision,close:true})}).catch(()=>{})
+   if(close)request('/studio-chat/inbox',{method:'POST',body:JSON.stringify({token:watch.token,revision:watch.revision,client:inboxClient,close:true})}).catch(()=>{})
  }
  function receivedVideo(r,file){
    const next=result(file,'video');
@@ -1779,7 +1779,7 @@
    async function receive(){
      if(inboxes.get(r.time)!==watch)return;
      try{
-       const data=await api('/studio-chat/inbox',{method:'POST',body:JSON.stringify({token,revision:watch.revision}),signal:AbortSignal.timeout(12000)});
+       const data=await api('/studio-chat/inbox',{method:'POST',body:JSON.stringify({token,revision:watch.revision,client:inboxClient}),signal:AbortSignal.timeout(12000)});
        if(inboxes.get(r.time)!==watch)return;
        // Never consume a revision before the stream has committed this turn.
        if(activeTurn===r||!loaded){continuePolling();return}
@@ -1897,13 +1897,16 @@
        if(inboxes.get(r.time)===watch){
          watch.heartbeat=0;
          if(currentTurn()===r||r===mainTurn){primary='等待重连';showOwner(r.account,primary)}
-         if((watch.errors=(watch.errors||0)+1)>=3){stopInbox(r.time);return}
+         // A transient HTTP failure says nothing about the reader. In
+         // particular file-only turns may have no second way to reconnect.
+         watch.errors=(watch.errors||0)+1
        }
      }
      continuePolling()
    }
    function continuePolling(){
-     if(inboxes.get(r.time)===watch)watch.timer=setTimeout(receive,document.hidden?1200:650)
+     const backoff=watch.errors?Math.min(5000,650*2**Math.min(3,Math.max(0,watch.errors-2))):0;
+     if(inboxes.get(r.time)===watch)watch.timer=setTimeout(receive,Math.max(backoff,document.hidden?1200:650))
    }
    watch.timer=setTimeout(receive,80)
  }
@@ -2801,7 +2804,7 @@
    const title=ev.heading||(summaryStep?'摘要':ev.label);
    content.append(node('h2','',title));
    const staleAction=summaryStep&&done&&reply&&body===description&&/^(正在|等待|Running|Waiting)/i.test(body);
-   if(!staleAction&&body&&body!==ev.label&&body!==title)content.append(taskCopy(body.slice(0,32000)));
+   if(!staleAction&&body&&body!==ev.label&&body!==title)content.append(taskCopy(body));
    else if(!assets.length&&!(reply&&(summaryStep||index===current)))content.append(node('p','mc-hint',done||failed?'Muse 未返回此步骤的详细说明。':'等待 Muse 更新此步骤…'));
    if(summaryStep&&failed&&!reply&&body.startsWith('90 秒内没有取得 Muse 送达结果')&&
       (t?.mv_activity?.status==='正在预热'||events.some(e=>e.label==='正在预热'))){
@@ -2811,7 +2814,7 @@
    // separate assistant bubble in chat, as on the original task panel.
    if(!(ev.body&&ev.documents?.length)&&(summaryStep||index===current)&&reply&&(staleAction||!body.includes(reply))){
      if(content.childElementCount>1)content.append(node('h3','','Muse 回复'));
-     content.append(taskCopy(String(reply).slice(0,32000)))
+     content.append(taskCopy(String(reply)))
    }
    if(assets.length){
      const local=assets.find(a=>a.taskOutput&&a.kind==='video');
@@ -3170,7 +3173,7 @@
  }
  function readWidgets(items){
    const out=[];
-   for(const w of items.slice(0,24)){
+   for(const w of items){
      try{
        if(w.kind==='audio'&&typeof w.data==='string'&&w.data.length<28*1024*1024&&/^audio\/(mpeg|wav|mp4|ogg|webm)$/.test(w.mime)){
          const bytes=Uint8Array.fromBase64?Uint8Array.fromBase64(w.data):Uint8Array.from(atob(w.data),s=>s.charCodeAt(0));
@@ -3179,9 +3182,13 @@
        }else if(w.kind==='space'&&typeof w.name==='string'){
          out.push(w)
        }else if(w.kind==='choices'){
-         const options=[...new Set(w.options.filter(s=>typeof s==='string'&&s.trim()&&s.length<=250).map(s=>s.trim()))].slice(0,12);
-         if(options.length&&!out.some(v=>v.kind==='choices'&&JSON.stringify(v.options)===JSON.stringify(options)))
-           out.push({kind:'choices',options})
+         // Preserve option indices. Identical labels can have different states.
+         const options=w.options;
+         if(!Array.isArray(options)||!options.length||!options.every(s=>typeof s==='string'&&s.trim()))continue;
+         const group={kind:'choices',options};
+         if(Array.isArray(w.disabled))group.disabled=options.map((_,i)=>!!w.disabled[i]);
+         if(Number.isInteger(w.chosen)&&options[w.chosen])group.chosen=w.chosen;
+         if(!out.some(v=>v.kind==='choices'&&JSON.stringify(v)===JSON.stringify(group)))out.push(group)
        }else if(w.kind==='document'){
          const name=String(w.name).replace(/[\\/:*?"<>|\x00-\x1f]/g,'_'),ext=fileExt(name);
          if(!Object.hasOwn(documentTypes,ext)||typeof w.data!=='string'||!w.data||w.data.length>28*1024*1024)throw Error();
@@ -4910,8 +4917,8 @@
      if(w?.kind==='audio')return w.file instanceof Blob;
      if(w?.kind==='space')return typeof w.name==='string'&&(!w.body||typeof w.body==='string');
      if(w?.kind==='choices'){
-       if(!Array.isArray(w.options)||!w.options.length||w.options.length>12||
-          !w.options.every(s=>typeof s==='string'&&s.trim()&&s.length<=250))return false;
+       if(!Array.isArray(w.options)||!w.options.length||
+          !w.options.every(s=>typeof s==='string'&&s.trim()))return false;
        if(!Number.isInteger(w.chosen)||!w.options[w.chosen])delete w.chosen;
        return true
      }
@@ -4961,9 +4968,14 @@
      if(!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(id))continue;
      clearTimeout(recoveryTimers.get(r));recoveryTimers.delete(r);
      try{
+       const before={account:r.account,thread:r.thread?.id,proof:r.thread?.proof,answer:r.answer};
        const data=await api('/studio-chat/recovered',{method:'POST',
          body:JSON.stringify({account:r.account,delivery_id:id,thread:r.thread?.id||''}),signal:AbortSignal.timeout(4000)});
        if(!rows.includes(r)||activeTurn===r||(r.thread?.id&&data.thread!==r.thread.id))continue;
+       // A live update, account change or newer turn beats a stale disk read.
+       if(r.account!==before.account||r.thread?.id!==before.thread||r.thread?.proof!==before.proof||
+          r.answer!==before.answer||lost&&!(interrupted(r)||r.inboxStatus==='closed')||
+          (r.deliveryId||r.followups?.at(-1)?.id)!==id||before.proof&&data.proof&&data.proof!==before.proof)continue;
        if(enrich){
          if(data.thread!==bound||JSON.stringify(data.bubbles)!==JSON.stringify(r.bubbles)||
             r.answer!==r.bubbles.join('\n\n')||r.thread.account!==r.account||
@@ -5030,7 +5042,10 @@
          if(!Array.isArray(data.bubbles)||!data.bubbles.every(t=>typeof t==='string')||
             data.layout?.styles?.length!==data.bubbles.length)continue;
          const full=data.bubbles.join('\n\n');
-         if(!full.startsWith(r.answer||'')){
+         // Muse may rewrite an entire draft. Require a verified binding to
+         // replace, rather than append to, an interrupted partial response.
+         const revised=lost&&bound&&/^[a-f0-9]{64}$/.test(before.proof)&&before.proof===data.proof;
+         if(!revised&&!full.startsWith(r.answer||'')){
            const prior=legacy&&rows.find(t=>t.time===r.previousTime);
            if(!prior?.answer||prior.account!==r.account||prior.thread?.account!==r.account||
               prior.thread.id!==bound||r.answer!==prior.answer+'\n\n'+full)continue
